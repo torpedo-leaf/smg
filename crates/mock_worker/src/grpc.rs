@@ -1696,6 +1696,19 @@ impl MockScheduler {
         }
     }
 
+    /// Reported `(dp_rank_count, dp_rank_count_verified)` for a `GetLoads`
+    /// answer: an unfiltered poll states the managed `dp_size` and verifies
+    /// only when every managed rank returned a row; a rank-filtered poll
+    /// states and verifies a single matching rank.
+    pub(super) fn load_rank_count(&self, wanted: Option<i32>, rows: usize) -> (i32, bool) {
+        if wanted.is_some() {
+            (i32::try_from(rows).unwrap_or(i32::MAX), rows == 1)
+        } else {
+            let width = self.dp_size();
+            (i32::try_from(width).unwrap_or(i32::MAX), rows == width)
+        }
+    }
+
     /// The KV-event subscription every wire serves alike (the batches are the
     /// shared proto's). Realistic mode with prefix caching, and
     /// `--grpc-kv-events` left on: the ranks' KV
@@ -2569,6 +2582,7 @@ const HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
 struct RankLoadSource {
     worker: String,
     dp_rank: usize,
+    dp_rank_count: u32,
     engine: Engine,
     prefill_pending: Arc<AtomicU64>,
     counts_resident: bool,
@@ -2580,6 +2594,7 @@ impl RankLoadSource {
         Self {
             worker: worker.name.clone(),
             dp_rank,
+            dp_rank_count: u32::try_from(worker.ranks.len().max(1)).unwrap_or(u32::MAX),
             engine: rank.engine.clone(),
             prefill_pending: Arc::clone(&rank.prefill_pending),
             counts_resident: worker.cfg.grpc_wire.counts_resident_tokens(),
@@ -2610,6 +2625,7 @@ impl RankLoadSource {
         record.engine_silence_ms = silence_ms(&self.engine);
         record.engine_reports_steps = Some(step_reports);
         record.prefill_pending_tokens = Some(pending_u32(&self.prefill_pending));
+        record.dp_rank_count = Some(self.dp_rank_count);
         record.values = fields.into_values();
         record
     }
@@ -2770,6 +2786,7 @@ struct LoadRecords {
     /// as the Rust relay's.
     next_tick: Instant,
     sample: u64,
+    last_telemetry_at: std::collections::BTreeMap<Option<i32>, Instant>,
 }
 
 #[expect(
@@ -2798,8 +2815,16 @@ impl LoadRecords {
 
     fn record(&mut self, rank: Option<i32>, load_only: bool) -> common::EngineLoad {
         self.sample += 1;
-        // As the Rust relay: telemetry on heartbeats and the first record.
-        let mut record = self.current(rank, !load_only && self.sample > 1);
+        let now = Instant::now();
+        let send_telemetry = load_only
+            || self
+                .last_telemetry_at
+                .get(&rank)
+                .is_none_or(|&at| now.saturating_duration_since(at) >= HEARTBEAT_INTERVAL);
+        if send_telemetry {
+            self.last_telemetry_at.insert(rank, now);
+        }
+        let mut record = self.current(rank, !send_telemetry);
         record.sample = self.sample;
         record.load_only = load_only;
         record
@@ -2905,6 +2930,7 @@ fn with_load_records(
         to_visit: 0..0,
         next_tick: Instant::now() + LOAD_TICK,
         sample: 0,
+        last_telemetry_at: std::collections::BTreeMap::new(),
     };
     Box::pin(stream::unfold(records, |mut records| async move {
         loop {
@@ -4296,6 +4322,7 @@ mod tests {
             let source = RankLoadSource {
                 worker: String::new(),
                 dp_rank: 0,
+                dp_rank_count: 1,
                 engine: engine.clone(),
                 prefill_pending: Arc::new(AtomicU64::new(0)),
                 counts_resident,
@@ -4314,6 +4341,7 @@ mod tests {
         let source = RankLoadSource {
             worker: String::new(),
             dp_rank: 0,
+            dp_rank_count: 1,
             engine: Engine::spawn(engine::EngineParams::default()),
             prefill_pending: Arc::new(AtomicU64::new(0)),
             counts_resident: false,
@@ -4621,6 +4649,7 @@ mod tests {
                 vec![RankLoadSource {
                     worker: String::new(),
                     dp_rank: 0,
+                    dp_rank_count: 1,
                     engine: engine.clone(),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     counts_resident: false,
@@ -4692,6 +4721,7 @@ mod tests {
                 vec![RankLoadSource {
                     worker: String::new(),
                     dp_rank: 0,
+                    dp_rank_count: 1,
                     engine: engine.clone(),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     counts_resident: false,
@@ -4733,6 +4763,7 @@ mod tests {
         let source = |rank: usize| RankLoadSource {
             worker: String::new(),
             dp_rank: rank,
+            dp_rank_count: 3,
             engine: engines[rank].clone(),
             prefill_pending: Arc::new(AtomicU64::new(0)),
             counts_resident: false,

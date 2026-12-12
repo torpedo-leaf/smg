@@ -512,7 +512,38 @@ struct RoutingState {
     /// request retire several slots and leave the rank looking emptier than it
     /// is.
     inflight: HashMap<u32, HashSet<String>>,
+    /// Locally aborted request ids awaiting either explicit engine finish ack
+    /// (DP>1) or reconciliation when the rank empties with no unaccounted work
+    /// on the engine (vLLM DP=1, SGLang). Bounded per rank by
+    /// [`MAX_PENDING_ABORTS_PER_RANK`]; overflow sets the rank in
+    /// `pending_aborts_overflow`.
+    pending_aborts: HashMap<u32, HashSet<String>>,
+    pending_aborts_overflow: HashSet<u32>,
+    /// Live in-flight requests whose KV blocks remain pinned past terminal
+    /// output (e.g., vLLM disaggregated prefill with `do_remote_decode: true`).
+    transfer_backed_inflight: HashMap<u32, HashSet<String>>,
+    /// Locally cancelled transfer-backed request ids retained (bounded by
+    /// [`MAX_PENDING_ABORTS_PER_RANK`]) so a racing terminal output arriving
+    /// before the abort lands still marks `kv_pinned_by_transfer`. Overflow
+    /// conservatively marks `kv_pinned_by_transfer` until the engine reports
+    /// zero occupancy or resets.
+    transfer_backed_aborts: HashMap<u32, HashSet<String>>,
+    /// Ranks on which a transfer-backed prefill finished with pinned KV
+    /// blocks. Prefill ranks preserve measured `kv_cache_usage` while idle
+    /// until the engine reports `kv_cache_usage == 0.0` or resets, because
+    /// vLLM does not notify the frontend when remote decode finishes pulling
+    /// pinned blocks.
+    kv_pinned_by_transfer: HashSet<u32>,
+    /// Ranks confirmed idle (all in-flight requests retired, no pending aborts,
+    /// no active transfer pin). Preserved across stats-only batches with zero
+    /// queue counts until new work is submitted or the engine reports activity.
+    confirmed_idle: HashSet<u32>,
 }
+
+/// Cap on locally aborted request ids stored per rank for exact finished-set
+/// matching; overflow falls back to conservative pressure preservation until
+/// reconciled.
+const MAX_PENDING_ABORTS_PER_RANK: usize = 256;
 
 /// One frame queued for the engines' shared input socket.
 struct InputFrame {
@@ -737,7 +768,12 @@ impl<P: EngineProtocol> ClientInner<P> {
     ///
     /// Returns the engine's position in `engines`, which is also its place in
     /// `engine_layouts`.
-    fn select_engine(&self, data_parallel_rank: Option<u32>, request_id: &str) -> Result<usize> {
+    fn select_engine(
+        &self,
+        data_parallel_rank: Option<u32>,
+        request_id: &str,
+        retains_kv_on_finish: bool,
+    ) -> Result<usize> {
         match data_parallel_rank {
             Some(rank) => {
                 let position = self
@@ -748,12 +784,19 @@ impl<P: EngineProtocol> ClientInner<P> {
                         rank,
                         num_engines: self.engines.len() as u32,
                     })?;
-                self.routing
-                    .lock()
+                let mut routing = self.routing.lock();
+                routing
                     .inflight
                     .entry(rank)
                     .or_default()
                     .insert(request_id.to_string());
+                if retains_kv_on_finish {
+                    routing
+                        .transfer_backed_inflight
+                        .entry(rank)
+                        .or_default()
+                        .insert(request_id.to_string());
+                }
                 Ok(position)
             }
             None => {
@@ -763,7 +806,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                     });
                 }
                 let mut routing = self.routing.lock();
-                let RoutingState { load, inflight, .. } = &mut *routing;
+                let RoutingState {
+                    load,
+                    inflight,
+                    transfer_backed_inflight,
+                    ..
+                } = &mut *routing;
                 let count = self.engines.len();
                 let start = self.scan_start.fetch_add(1, Ordering::Relaxed) % count;
                 let mut best: Option<(f64, usize)> = None;
@@ -792,6 +840,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                         .entry(index)
                         .or_default()
                         .insert(request_id.to_string());
+                    if retains_kv_on_finish {
+                        transfer_backed_inflight
+                            .entry(index)
+                            .or_default()
+                            .insert(request_id.to_string());
+                    }
                 }
                 Ok(position)
             }
@@ -826,31 +880,169 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// streams.
     fn fail_in_flight(&self, error: Arc<Error>) {
         self.registry.lock().fail_all(error);
-        self.routing.lock().inflight.clear();
+        let mut routing = self.routing.lock();
+        routing.inflight.clear();
+        routing.pending_aborts.clear();
+        routing.pending_aborts_overflow.clear();
+        routing.transfer_backed_inflight.clear();
+        routing.transfer_backed_aborts.clear();
+        routing.kv_pinned_by_transfer.clear();
+        routing.confirmed_idle.clear();
+        drop(routing);
         self.loads_moved();
     }
 
-    /// Retire in-flight request ids from a rank. Idempotent: an id already
-    /// retired by a racing path is simply absent.
+    /// Retire engine-finished request ids from a rank. Idempotent: an id
+    /// already retired by a racing path is simply absent.
     ///
-    /// When the retirement empties the rank, its stored queue counts are
-    /// zeroed too: engines only report load on output batches (there is no
+    /// When retirement empties the rank, its stored queue counts are zeroed
+    /// too: engines only report load on output batches (there is no
     /// heartbeat), and the last batch a rank ever sends is sampled before its
     /// final request's finish is committed — so an idle rank's last snapshot
-    /// permanently shows that request still resident. This client routed
-    /// every request, so an empty in-flight set is ground truth that the
-    /// rank's queue is empty; the KV term is left as reported (cache pages
-    /// outlive requests).
-    fn release<'a>(&self, engine_index: u32, request_ids: impl IntoIterator<Item = &'a str>) {
+    /// permanently shows that request still resident. `kv_cache_usage` is left
+    /// as reported (cache pages outlive requests), while `active_kv_usage`
+    /// reads `Some(0.0)` only once engine completion or an authoritative idle
+    /// snapshot (`raw_counts == Some((0, 0))`) proves no in-flight or aborted
+    /// requests remain active and no transfer-backed prefill still pins KV
+    /// blocks.
+    fn release_finished<'a>(
+        &self,
+        engine_index: u32,
+        finished: impl IntoIterator<Item = (&'a str, bool)>,
+        batch_retains_kv: bool,
+        raw_counts: Option<(u64, u64)>,
+        raw_kv_zero: bool,
+    ) {
         let mut routing = self.routing.lock();
-        let Some(ids) = routing.inflight.get_mut(&engine_index) else {
+        let mut any_finished = false;
+        let mut finished_from_inflight = 0u64;
+        let mut retains_kv = batch_retains_kv;
+        for (request_id, via_normal_completion) in finished {
+            any_finished = true;
+            if routing
+                .inflight
+                .get_mut(&engine_index)
+                .is_some_and(|ids| ids.remove(request_id))
+            {
+                finished_from_inflight = finished_from_inflight.saturating_add(1);
+            }
+            if let Some(pending) = routing.pending_aborts.get_mut(&engine_index) {
+                pending.remove(request_id);
+            }
+            let was_transfer_backed = routing
+                .transfer_backed_inflight
+                .get_mut(&engine_index)
+                .is_some_and(|tb| tb.remove(request_id))
+                || routing
+                    .transfer_backed_aborts
+                    .get_mut(&engine_index)
+                    .is_some_and(|tb| tb.remove(request_id));
+            // Only a normal terminal output means the prefill actually finished
+            // and pinned blocks; an abort or request error (or an out-of-band
+            // finished_requests entry after a local abort) freed blocks right away.
+            if was_transfer_backed && via_normal_completion {
+                retains_kv = true;
+            }
+        }
+        let inflight_empty = routing
+            .inflight
+            .get(&engine_index)
+            .is_some_and(HashSet::is_empty);
+        // Reconcile pending aborts only when our local in-flight set is now
+        // empty (so unsent local reservations cannot match an active aborted
+        // request) and the engine's pre-commit queue count is at most the
+        // in-flight requests this batch just finished.
+        if inflight_empty {
+            if let Some((raw_running, raw_waiting)) = raw_counts {
+                if raw_running.saturating_add(raw_waiting) <= finished_from_inflight {
+                    routing.pending_aborts.remove(&engine_index);
+                    routing.pending_aborts_overflow.remove(&engine_index);
+                    // Clear deferred cancelled transfer markers when a later
+                    // real request just finished on the engine or the engine
+                    // reported zero KV occupancy.
+                    if finished_from_inflight > 0 || raw_kv_zero {
+                        routing.transfer_backed_aborts.remove(&engine_index);
+                    }
+                }
+            }
+        }
+        if retains_kv {
+            routing.kv_pinned_by_transfer.insert(engine_index);
+            routing.confirmed_idle.remove(&engine_index);
+            if let Some(load) = routing.load.get_mut(&engine_index) {
+                load.active_kv_usage = None;
+            }
+        }
+        if !routing.inflight.contains_key(&engine_index) {
+            return;
+        }
+        if inflight_empty {
+            let pending_aborts_empty = routing
+                .pending_aborts
+                .get(&engine_index)
+                .is_none_or(HashSet::is_empty)
+                && !routing.pending_aborts_overflow.contains(&engine_index);
+            let kv_pinned = routing.kv_pinned_by_transfer.contains(&engine_index);
+            let engine_idle_snapshot = raw_counts == Some((0, 0));
+            if let Some(load) = routing.load.get_mut(&engine_index) {
+                load.num_running = 0;
+                load.num_waiting = 0;
+                load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
+                load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
+                if (any_finished || engine_idle_snapshot) && pending_aborts_empty && !kv_pinned {
+                    load.active_kv_usage = Some(0.0);
+                    routing.confirmed_idle.insert(engine_index);
+                }
+            }
+        }
+        drop(routing);
+        self.loads_moved();
+    }
+
+    /// Retire one locally cancelled or failed request from the rank named by
+    /// `engine_id`, if it has one, keeping the last measured `active_kv_usage`
+    /// until the engine confirms completion or publishes an authoritative
+    /// reconciled snapshot. When `await_engine_ack` is true and the request
+    /// was still in flight, record it in bounded `pending_aborts` (and move
+    /// any transfer-backed marker to bounded `transfer_backed_aborts`) so a
+    /// racing nonterminal batch cannot claim zero active KV and a racing
+    /// prefill completion still marks its transfer pin.
+    fn release_one(&self, engine_id: &EngineId, request_id: &str, await_engine_ack: bool) {
+        let Some(index) = engine_id.engine_index() else {
             return;
         };
-        for request_id in request_ids {
-            ids.remove(request_id);
+        let mut routing = self.routing.lock();
+        let was_inflight = routing
+            .inflight
+            .get_mut(&index)
+            .is_some_and(|ids| ids.remove(request_id));
+        let was_transfer_backed = routing
+            .transfer_backed_inflight
+            .get_mut(&index)
+            .is_some_and(|tb| tb.remove(request_id));
+        if await_engine_ack && was_inflight {
+            if routing.confirmed_idle.remove(&index) {
+                if let Some(load) = routing.load.get_mut(&index) {
+                    load.active_kv_usage = None;
+                }
+            }
+            let pending = routing.pending_aborts.entry(index).or_default();
+            if pending.len() < MAX_PENDING_ABORTS_PER_RANK {
+                pending.insert(request_id.to_string());
+            } else {
+                routing.pending_aborts_overflow.insert(index);
+            }
+            if was_transfer_backed {
+                let deferred = routing.transfer_backed_aborts.entry(index).or_default();
+                if deferred.len() < MAX_PENDING_ABORTS_PER_RANK {
+                    deferred.insert(request_id.to_string());
+                } else {
+                    routing.kv_pinned_by_transfer.insert(index);
+                }
+            }
         }
-        if ids.is_empty() {
-            if let Some(load) = routing.load.get_mut(&engine_index) {
+        if routing.inflight.get(&index).is_some_and(HashSet::is_empty) {
+            if let Some(load) = routing.load.get_mut(&index) {
                 load.num_running = 0;
                 load.num_waiting = 0;
                 load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
@@ -861,10 +1053,24 @@ impl<P: EngineProtocol> ClientInner<P> {
         self.loads_moved();
     }
 
-    /// Retire one request from the rank named by `engine_id`, if it has one.
-    fn release_one(&self, engine_id: &EngineId, request_id: &str) {
-        if let Some(index) = engine_id.engine_index() {
-            self.release(index, [request_id]);
+    /// Invalidate a rank's confirmed-idle override once a request has actually
+    /// been handed to the engine and is still in flight (so neither a
+    /// pre-enqueue failure nor a fast completion racing `await_writes` can
+    /// strip `active_kv_usage = Some(0.0)` from an idle rank).
+    fn clear_confirmed_idle(&self, engine_id: &EngineId, request_id: &str) {
+        let Some(index) = engine_id.engine_index() else {
+            return;
+        };
+        let mut routing = self.routing.lock();
+        if routing
+            .inflight
+            .get(&index)
+            .is_some_and(|ids| ids.contains(request_id))
+            && routing.confirmed_idle.remove(&index)
+        {
+            if let Some(load) = routing.load.get_mut(&index) {
+                load.active_kv_usage = None;
+            }
         }
     }
 
@@ -1871,10 +2077,11 @@ impl<P: EngineProtocol> Client<P> {
 
         // Selection reserves the engine's in-flight slot; every failure path
         // from here to a successful hand-off must release it.
-        let position = match self
-            .inner
-            .select_engine(P::data_parallel_rank(&request), &request_id)
-        {
+        let position = match self.inner.select_engine(
+            P::data_parallel_rank(&request),
+            &request_id,
+            P::retains_kv_on_finish(&request),
+        ) {
             Ok(position) => position,
             Err(error) => {
                 self.inner.registry.lock().remove_all([request_id.as_str()]);
@@ -1927,6 +2134,8 @@ impl<P: EngineProtocol> Client<P> {
         }
         // Charge an accepted or owned queued prompt to the silence allowance.
         self.inner.registry.lock().handed(&guard.request_id);
+        self.inner
+            .clear_confirmed_idle(&guard.engine_id, &guard.request_id);
         self.inner.loads_moved();
 
         // SGLang has independent ranks. Ordinary submits still wake peers only
@@ -1954,7 +2163,7 @@ impl<P: EngineProtocol> Client<P> {
     pub async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
         let request_id = request_id.to_string();
         self.inner.registry.lock().remove_all([request_id.as_str()]);
-        self.inner.release_one(engine_id, &request_id);
+        self.inner.release_one(engine_id, &request_id, true);
         self.inner.abort(engine_id, &request_id).await
     }
 
@@ -2338,6 +2547,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let kv_transfer = batch
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
+        let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
+        let raw_kv_zero = batch.load.is_some_and(|load| load.kv_cache_usage == 0.0);
         if batch.load.is_some() || kv_transfer.is_some() {
             // A report is kept under the index of an engine this client
             // holds, so the maps keep one entry a connected rank.
@@ -2347,7 +2558,17 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
             if held {
                 let mut routing = inner.routing.lock();
-                if let Some(load) = batch.load {
+                if let Some(mut load) = batch.load {
+                    if load.kv_cache_usage == 0.0 {
+                        routing.kv_pinned_by_transfer.remove(&batch.engine_index);
+                    }
+                    if load.num_running > 0 || load.num_waiting > 0 {
+                        routing.confirmed_idle.remove(&batch.engine_index);
+                    } else if routing.confirmed_idle.contains(&batch.engine_index)
+                        && load.active_kv_usage.is_none()
+                    {
+                        load.active_kv_usage = Some(0.0);
+                    }
                     routing.load.insert(batch.engine_index, load);
                 }
                 if let Some(transfers) = kv_transfer {
@@ -2374,9 +2595,18 @@ impl<P: EngineProtocol> Dispatcher<P> {
         if let Some(reply) = batch.utility {
             registry.resolve_utility(reply);
         }
+        let mut batch_retains_kv = false;
+        let mut normal_completion_ids: HashSet<FrameStr> = HashSet::new();
         for output in batch.outputs {
             if output.finished() {
-                finished.insert(output.request_id_shared());
+                if output.retains_kv_on_finish() {
+                    batch_retains_kv = true;
+                }
+                let id = output.request_id_shared();
+                if output.completed_normally() {
+                    normal_completion_ids.insert(id.clone());
+                }
+                finished.insert(id);
             }
             registry.route(output);
         }
@@ -2387,7 +2617,15 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
-        inner.release(batch.engine_index, finished.iter().map(FrameStr::as_str));
+        inner.release_finished(
+            batch.engine_index,
+            finished
+                .iter()
+                .map(|id| (id.as_str(), normal_completion_ids.contains(id))),
+            batch_retains_kv,
+            raw_counts,
+            raw_kv_zero,
+        );
         inner.loads_moved();
         next
     }
@@ -2433,7 +2671,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
     /// that failed.
     fn forward_abort(&self, engine_id: EngineId, request_id: String) {
         self.inner.registry.lock().remove_all([request_id.as_str()]);
-        self.inner.release_one(&engine_id, &request_id);
+        self.inner.release_one(&engine_id, &request_id, true);
         if let Err(error) = self.inner.queue_abort(&engine_id, &request_id) {
             warn!(%error, %request_id, "failed to queue abort");
         }
@@ -2460,7 +2698,16 @@ impl<P: EngineProtocol> Dispatcher<P> {
         if unexplained < window {
             return Verdict::Keep(registry.next_tick(now));
         }
-        self.inner.routing.lock().inflight.clear();
+        {
+            let mut routing = self.inner.routing.lock();
+            routing.inflight.clear();
+            routing.pending_aborts.clear();
+            routing.pending_aborts_overflow.clear();
+            routing.transfer_backed_inflight.clear();
+            routing.transfer_backed_aborts.clear();
+            routing.kv_pinned_by_transfer.clear();
+            routing.confirmed_idle.clear();
+        }
         warn!(
             prefill_pending_tokens = registry.prefill_pending_tokens(),
             "no engine output through {unexplained:?} of in-flight requests past \
@@ -2666,7 +2913,8 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
             .registry
             .lock()
             .remove_all([self.request_id.as_str()]);
-        self.inner.release_one(&self.engine_id, &self.request_id);
+        self.inner
+            .release_one(&self.engine_id, &self.request_id, abort);
         if abort {
             let _ = self
                 .inner

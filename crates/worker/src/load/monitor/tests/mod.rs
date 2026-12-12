@@ -65,6 +65,10 @@ impl LoadRecord for Unread {
     fn prefill_pending(&self) -> Option<u64> {
         panic!("the pending prefill of an ignored record was read")
     }
+
+    fn dp_rank_count(&self) -> Option<u32> {
+        panic!("the rank count of an ignored record was read")
+    }
 }
 
 /// A pushed record as plain data: the six readings the monitor takes of a
@@ -82,6 +86,7 @@ pub(super) struct PushedRecord {
     pub(super) engine_silence: Option<Duration>,
     pub(super) reports_every_step: bool,
     pub(super) prefill_pending: Option<u64>,
+    pub(super) dp_rank_count: Option<u32>,
 }
 
 impl Default for PushedRecord {
@@ -93,6 +98,7 @@ impl Default for PushedRecord {
             engine_silence: None,
             reports_every_step: false,
             prefill_pending: None,
+            dp_rank_count: None,
         }
     }
 }
@@ -136,6 +142,12 @@ impl PushedRecord {
     pub(super) fn total_tokens(mut self, total: i32) -> Self {
         self.snapshot.max_total_num_tokens = total;
         self.telemetry |= LoadTelemetry::TOTAL_TOKENS;
+        self
+    }
+
+    /// The record carrying `count` as the servicer's managed DP rank count.
+    pub(super) fn dp_rank_count(mut self, count: u32) -> Self {
+        self.dp_rank_count = Some(count);
         self
     }
 
@@ -203,6 +215,10 @@ impl LoadRecord for PushedRecord {
 
     fn prefill_pending(&self) -> Option<u64> {
         self.prefill_pending
+    }
+
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.dp_rank_count
     }
 }
 
@@ -4825,5 +4841,412 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
     assert_eq!(
         *sink.said.lock(),
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
+    );
+}
+
+/// Pushed files verify rank coverage only when the servicer's `dp_rank_count`
+/// (or an unambiguous runtime's metadata width) matches every present rank,
+/// and splicing a removed rank's racing push onto a narrower poll answer
+/// clears verification.
+#[tokio::test]
+async fn pushed_reports_verify_rank_coverage_only_once_every_managed_rank_is_present() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://sglang:9000", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let now = Instant::now();
+    let rec = pushed(2)
+        .used_tokens(1_000)
+        .total_tokens(4_000)
+        .dp_rank_count(2);
+
+    monitor.apply_pushed_load(&worker, 0, &rec, now);
+    monitor.flush_pushed();
+    let partial = monitor
+        .load_state
+        .snapshot()
+        .get("grpc://sglang:9000")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            partial.dp_rank_count,
+            partial.dp_rank_count_unverified,
+            partial.verified_dp_rank_count(),
+        ),
+        (1, true, None)
+    );
+
+    monitor.apply_pushed_load(&worker, 1, &rec, now);
+    monitor.flush_pushed();
+    let full = monitor
+        .load_state
+        .snapshot()
+        .get("grpc://sglang:9000")
+        .unwrap()
+        .clone();
+    assert_eq!(full.verified_dp_rank_count(), Some(2));
+    assert_eq!(full.total_active_kv_tokens(), Some(1_600));
+
+    // Rank 1 pushes after `now`, then a poll returning only rank 0 (`dp_rank_count = 1`)
+    // splices rank 1's newer push: the spliced report is marked unverified.
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &pushed(1).dp_rank_count(1),
+        now + Duration::from_millis(20),
+    );
+    let mut engine = vec![(Arc::clone(&worker), Some(answer_of(0, 3)))];
+    monitor.reconcile_engine(&mut engine, now + Duration::from_millis(5));
+    assert_eq!(engine[0].1.as_ref().unwrap().verified_dp_rank_count(), None);
+
+    // Metadata fallback: SGLang trusts `discovered_labels["dp_size"]` when the
+    // wire omits `dp_rank_count`, whereas vLLM refuses cluster-wide `dp_size`.
+    let labels = HashMap::from([("dp_size".to_string(), "2".to_string())]);
+    for (url, runtime, expected) in [
+        ("grpc://sgl:9001", RuntimeType::Sglang, Some(2)),
+        ("grpc://vllm:9002", RuntimeType::Vllm, None),
+    ] {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = runtime;
+        let peer: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .discovered_labels(labels.clone())
+                .build(),
+        );
+        peer.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&peer)).unwrap();
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&peer, rank, &pushed(1).total_tokens(1_000), now);
+        }
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .get(url)
+                .unwrap()
+                .verified_dp_rank_count(),
+            expected,
+            "{url}"
+        );
+    }
+}
+
+/// Pushed-file race guards:
+/// - `ids_match` rejects a pushed file whose rank IDs diverge from a verified poll.
+/// - `observe_pushed_width` ignores an older push's width after a newer sample.
+/// - A delayed poll started before a newer push with a wider width does not
+///   overwrite the resolved width and clears verification on the merged poll answer.
+/// - An unreported placeholder (`dp_rank_count(0)`) keeps the file unverified
+///   until that rank publishes a real snapshot.
+/// - An unpinned empty poll with positive `dp_rank_count` preserves its width
+///   so classic reconciliation does not evict previously pushed ranks.
+/// - A newer poll reporting an expanded width invalidates older `authoritative_ranks`.
+#[tokio::test]
+async fn pushed_file_guards_rank_ids_sample_order_delayed_polls_and_placeholders() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(50);
+    let t2 = t0 + Duration::from_millis(100);
+
+    // 1. `ids_match` guard: rank 0 pushes, verified poll lists [0, 1], then a
+    // delayed push from rank 2 arrives — the pushed file's IDs [0, 2] do not
+    // match [0, 1] so the flushed load_state stays unverified.
+    let w_ids = ready_worker("grpc://ids:9000", "m");
+    registry.register(Arc::clone(&w_ids)).unwrap();
+    monitor.apply_pushed_load(&w_ids, 0, &pushed(1).dp_rank_count(2), t0);
+    let poll_01 = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut engine = vec![(Arc::clone(&w_ids), Some(poll_01))];
+    monitor.reconcile_engine(&mut engine, t1);
+    monitor.apply_pushed_load(&w_ids, 2, &pushed(1).dp_rank_count(2), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_ids.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "pushed rank 2 disagrees with authoritative poll ranks [0, 1]"
+    );
+
+    // 2. Sample-time ordering in `observe_pushed_width`: ranks 0 and 1 push
+    // width 2 at t1; an older record from rank 2 with width 3 sampled at t0
+    // must not raise the resolved width to 3, leaving the 3-row file unverified.
+    let w_order = ready_worker("grpc://order:9000", "m");
+    registry.register(Arc::clone(&w_order)).unwrap();
+    monitor.apply_pushed_load(&w_order, 0, &pushed(1).dp_rank_count(2), t1);
+    monitor.apply_pushed_load(&w_order, 1, &pushed(1).dp_rank_count(2), t1);
+    monitor.apply_pushed_load(&w_order, 2, &pushed(1).dp_rank_count(3), t0);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_order.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "older sample with dp_rank_count(3) must not override newer dp_rank_count(2)"
+    );
+
+    // 3. Delayed poll started at t0 finishing after rank 0 pushed width 2 only
+    // 5 ms later (within the 20 ms PUSHED_ONE_WAY_MARGIN): the 1-rank poll
+    // answer must not overwrite managed_ranks back to 1, and the merged poll
+    // answer must lose verification.
+    let w_delay = ready_worker("grpc://delay:9000", "m");
+    registry.register(Arc::clone(&w_delay)).unwrap();
+    monitor.apply_pushed_load(
+        &w_delay,
+        0,
+        &pushed(1).dp_rank_count(2),
+        t0 + Duration::from_millis(5),
+    );
+    let mut delayed_engine = vec![(Arc::clone(&w_delay), Some(answer_of(0, 1)))];
+    monitor.reconcile_engine(&mut delayed_engine, t0);
+    assert_eq!(
+        delayed_engine[0]
+            .1
+            .as_ref()
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "merged delayed poll contradicted by newer push width must be unverified"
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_delay.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "delayed poll must not overwrite newer pushed width 2 with 1"
+    );
+
+    // 3b. Delayed push arriving within PUSHED_ONE_WAY_MARGIN after a verified
+    // 2-rank poll must not clear authoritative_ranks or certify a 1-rank file.
+    let w_delayed_push = ready_worker("grpc://delayed-push:9000", "m");
+    registry.register(Arc::clone(&w_delayed_push)).unwrap();
+    monitor.apply_pushed_load(&w_delayed_push, 0, &pushed(1).dp_rank_count(2), t0);
+    let poll_two = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut poll_two_engine = vec![(Arc::clone(&w_delayed_push), Some(poll_two))];
+    monitor.reconcile_engine(&mut poll_two_engine, t1);
+    monitor.apply_pushed_load(
+        &w_delayed_push,
+        0,
+        &pushed(1).dp_rank_count(1),
+        t1 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_delayed_push.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "delayed width-1 push inside transit window after verified 2-rank poll must stay unverified"
+    );
+
+    // 4. Placeholder sentinel (`dp_rank_count == Some(0)`) on a real protobuf
+    // `EngineLoad` keeps the pushed file unverified until the rank pushes a
+    // real snapshot (`dp_rank_count == Some(2)`).
+    let w_ph = ready_worker("grpc://placeholder:9000", "m");
+    registry.register(Arc::clone(&w_ph)).unwrap();
+    let proto_reported = crate::common_proto::EngineLoad {
+        running_requests: 1,
+        max_total_num_tokens: Some(4_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let proto_placeholder = crate::common_proto::EngineLoad {
+        running_requests: 0,
+        max_total_num_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&w_ph, 1, &proto_reported, t0);
+    monitor.apply_pushed_load(&w_ph, 0, &proto_placeholder, t0);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_ph.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "protobuf placeholder row (dp_rank_count == Some(0)) must not be certified as verified"
+    );
+    monitor.apply_pushed_load(&w_ph, 0, &proto_reported, t1);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_ph.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(2)
+    );
+
+    // 5. Unpinned empty poll carrying a positive managed width survives
+    // `scope_to_members` and does not evict previously pushed rows.
+    let w_empty = ready_worker("grpc://empty-width:9000", "m");
+    registry.register(Arc::clone(&w_empty)).unwrap();
+    monitor.apply_pushed_load(&w_empty, 0, &pushed(1).dp_rank_count(2), t0);
+    let mut scoped = Vec::new();
+    WorkerMonitor::scope_to_members(
+        &mut scoped,
+        &[Arc::clone(&w_empty)],
+        WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(scoped[0].as_ref().unwrap().dp_rank_count, 2);
+    let mut empty_engine = vec![(Arc::clone(&w_empty), scoped.pop().flatten())];
+    monitor.reconcile_engine(&mut empty_engine, t1);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_empty.url())
+            .unwrap()
+            .loads
+            .len(),
+        1,
+        "empty poll with positive managed width must keep previously pushed rank 0"
+    );
+
+    // 6. Worker expansion: poll 1 verifies rank [0], then poll 2 reports width 2
+    // with only rank 0 measured; the obsolete [0] ID list must be cleared so
+    // pushing both ranks 0 and 1 verifies at width 2.
+    let w_expand = ready_worker("grpc://expand:9000", "m");
+    registry.register(Arc::clone(&w_expand)).unwrap();
+    monitor.apply_pushed_load(&w_expand, 0, &pushed(1).dp_rank_count(1), t0);
+    let mut poll1 = vec![(
+        Arc::clone(&w_expand),
+        Some(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    )];
+    monitor.reconcile_engine(&mut poll1, t0 + Duration::from_millis(10));
+    let mut poll2 = vec![(
+        Arc::clone(&w_expand),
+        Some(WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    )];
+    monitor.reconcile_engine(&mut poll2, t1);
+    monitor.apply_pushed_load(&w_expand, 0, &pushed(1).dp_rank_count(2), t2);
+    monitor.apply_pushed_load(&w_expand, 1, &pushed(1).dp_rank_count(2), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_expand.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(2),
+        "expanded width must clear obsolete single-rank authoritative_ranks"
+    );
+
+    // 7. Width reduction (3 -> 2) with a partial poll containing only rank 0
+    // while removed rank 2 stays on file must NOT verify `[0, 2]`: every
+    // retained row must be observed under the new width first.
+    let w_shrink = ready_worker("grpc://shrink:9000", "m");
+    registry.register(Arc::clone(&w_shrink)).unwrap();
+    monitor.apply_pushed_load(&w_shrink, 0, &pushed(1).dp_rank_count(3), t0);
+    monitor.apply_pushed_load(&w_shrink, 2, &pushed(1).dp_rank_count(3), t0);
+    let mut shrink_poll1 = vec![(
+        Arc::clone(&w_shrink),
+        Some(WorkerLoadResponse {
+            dp_rank_count: 3,
+            loads: [0, 1, 2]
+                .into_iter()
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_total_num_tokens: 4_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+    )];
+    monitor.reconcile_engine(&mut shrink_poll1, t0 + Duration::from_millis(10));
+    let mut shrink_poll2 = vec![(
+        Arc::clone(&w_shrink),
+        Some(WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    )];
+    monitor.reconcile_engine(&mut shrink_poll2, t1);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_shrink.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "partial width-2 poll retaining removed rank 2 from width 3 must stay unverified"
     );
 }
