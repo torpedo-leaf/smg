@@ -347,6 +347,12 @@ pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
             .any(is_heif_brand)
 }
 
+/// Returns the heap scratch bytes required for derived-image peak estimation (`0` for non-derived
+/// containers and small `<= 16`-item / `<= 8`-`dimg` grids).
+pub(super) fn derived_scratch_bytes(bytes: &[u8]) -> usize {
+    peak_memory::derived_scratch_bytes(bytes)
+}
+
 /// Reads header metadata and peak pixel-buffer requirements for a HEIF, HEIC, or AVIF container.
 pub(super) fn read_header_info(bytes: &[u8]) -> ImageResult<HeifHeaderInfo> {
     let opened = OpenedHeif::open(bytes, &Limits::default())?;
@@ -400,6 +406,9 @@ fn decode_into_pool_core<F: FnOnce()>(
     let layout = opened.output_layout()?;
 
     limits.check_dimensions(layout.width, layout.height)?;
+    let scratch_bytes =
+        u64::try_from(peak_memory::derived_scratch_bytes(bytes)).unwrap_or(u64::MAX);
+    limits.clone().reserve(scratch_bytes)?;
     let estimate = opened.estimate_peak(bytes);
     let copy_bytes = u64::try_from(estimate.copy_phase_bytes).unwrap_or(u64::MAX);
     // Verify the caller's budget can cover the copy phase (output plane + pooled destination

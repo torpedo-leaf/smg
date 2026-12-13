@@ -1303,6 +1303,45 @@ const SAMPLE_AVIF_GRID_64X64_512X512_TILE: &[u8] = &[
 ];
 
 #[cfg(feature = "heif")]
+fn isobmff_box(tag: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len() + 8).expect("ISOBMFF box fits u32");
+    let mut out = Vec::with_capacity(len as usize);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(feature = "heif")]
+fn full_box(tag: [u8; 4], version: u8, flags: [u8; 3], payload: &[u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(4 + payload.len());
+    full.push(version);
+    full.extend_from_slice(&flags);
+    full.extend_from_slice(payload);
+    isobmff_box(tag, &full)
+}
+
+#[cfg(feature = "heif")]
+fn patch_all_ispe_dimensions(bytes: &mut [u8], width: u32, height: u32) {
+    let ispe_header = [
+        0x00, 0x00, 0x00, 0x14, b'i', b's', b'p', b'e', 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut idx = 0usize;
+    let mut patched = 0usize;
+    while idx + 20 <= bytes.len() {
+        if bytes[idx..idx + 12] == ispe_header {
+            bytes[idx + 12..idx + 16].copy_from_slice(&width.to_be_bytes());
+            bytes[idx + 16..idx + 20].copy_from_slice(&height.to_be_bytes());
+            patched += 1;
+            idx += 20;
+        } else {
+            idx += 1;
+        }
+    }
+    assert!(patched > 0, "expected at least one ispe box");
+}
+
+#[cfg(feature = "heif")]
 #[test]
 fn heif_resize_charges_retained_pooled_source_capacity() {
     let (_, has_av1) = available_codecs();
@@ -1337,28 +1376,90 @@ fn heif_resize_charges_retained_pooled_source_capacity() {
         assert_eq!((img.width(), img.height()), (rw, rh));
     }
 
-    // `CompositeOverWhite` holds the retained 8 MiB `Rgba8` pooled buffer alongside a 4 MiB
-    // pooled `Rgb8` composite output (`composite_over_white` -> `buffer_pool::take`).
-    let info = heif::read_header_info(SAMPLE_AVIF_1024X1026_RGBA).expect("1024x1026 header");
+    // Use a 1025x1366 monochrome-with-alpha RGBA frame so pooled source + pooled RGB composite
+    // output (8 MiB + 8 MiB = 16 MiB) exceeds native peak_decode (~14.2 MiB) rather than being
+    // masked by `max(info.peak_decode_bytes)`.
+    let mut composite_avif = SAMPLE_AVIF_1024X1026_RGBA.to_vec();
+    patch_all_ispe_dimensions(&mut composite_avif, 1025, 1366);
+    let ipma_tag = composite_avif
+        .windows(4)
+        .position(|w| w == b"ipma")
+        .expect("ipma tag");
+    assert_eq!(
+        &composite_avif[ipma_tag + 16..ipma_tag + 19],
+        &[0x86, 0x07, 0x08]
+    );
+    composite_avif[ipma_tag + 16..ipma_tag + 19].copy_from_slice(&[0x82, 0x83, 0x04]);
+    let info = heif::read_header_info(&composite_avif).expect("1025x1366 header");
+    assert_eq!(info.color_type, image::ColorType::Rgba8);
+    let source_pooled_comp = buffer_pool::allocation_capacity(1025 * 1366 * 4);
+    let output_pooled_comp = buffer_pool::allocation_capacity(1025 * 1366 * 3);
+    assert_eq!(source_pooled_comp, 8 * 1024 * 1024);
+    assert_eq!(output_pooled_comp, 8 * 1024 * 1024);
+    assert!(
+        source_pooled_comp + output_pooled_comp > info.peak_decode_bytes,
+        "precondition: pooled composite ({}) must exceed peak_decode_bytes ({})",
+        source_pooled_comp + output_pooled_comp,
+        info.peak_decode_bytes
+    );
     let composite_charged = AtomicUsize::new(0);
     let record_composite = |additional: usize| {
         composite_charged.fetch_add(additional, Ordering::Relaxed);
         Ok(())
     };
     read_image_header(
-        SAMPLE_AVIF_1024X1026_RGBA,
+        &composite_avif,
         None,
         TransparencyPolicy::CompositeOverWhite,
         Some(&record_composite),
     )
-    .expect("1024x1026 CompositeOverWhite header admission must succeed");
-    let output_pooled = buffer_pool::allocation_capacity(1024 * 1026 * 3);
-    assert_eq!(output_pooled, 4 * 1024 * 1024);
+    .expect("1025x1366 CompositeOverWhite header admission must succeed");
     assert_eq!(
         composite_charged.load(Ordering::Relaxed),
-        (source_pooled + output_pooled).max(info.peak_decode_bytes),
-        "CompositeOverWhite must charge both retained 8 MiB source and 4 MiB output pool classes"
+        source_pooled_comp + output_pooled_comp,
+        "CompositeOverWhite must charge both retained 8 MiB source and 8 MiB output pool classes"
     );
+}
+
+#[cfg(feature = "heif")]
+#[test]
+fn heif_monochrome_charges_one_byte_pooled_capacity() {
+    let mut mono_4k = SAMPLE_AVIF_MONOCHROME.to_vec();
+    patch_all_ispe_dimensions(&mut mono_4k, 4096, 3072);
+    let info = heif::read_header_info(&mono_4k).expect("4096x3072 mono AVIF header");
+    assert_eq!(info.dimensions, (4096, 3072));
+    assert_eq!(info.color_type, image::ColorType::L8);
+
+    let l8_pooled = buffer_pool::allocation_capacity(4096 * 3072);
+    let stale_rgb_pooled = buffer_pool::allocation_capacity(4096 * 3072 * 3);
+    assert_eq!(l8_pooled, 16 * 1024 * 1024);
+    assert_eq!(stale_rgb_pooled, 64 * 1024 * 1024);
+    assert!(l8_pooled < info.peak_decode_bytes);
+    assert!(stale_rgb_pooled > info.peak_decode_bytes);
+
+    let used = AtomicUsize::new(0);
+    let reserve_peak = |additional: usize| {
+        let total = used.fetch_add(additional, Ordering::Relaxed) + additional;
+        if total <= info.peak_decode_bytes {
+            Ok(())
+        } else {
+            Err("request budget exhausted".to_string())
+        }
+    };
+    read_image_header(
+        &mono_4k,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        Some(&reserve_peak),
+    )
+    .expect("4096x3072 L8 HEIF must fit peak_decode_bytes without 3-bpp pool inflation");
+    assert_eq!(used.load(Ordering::Relaxed), info.peak_decode_bytes);
+
+    // Resized L8 output must likewise charge 1 byte/pixel rather than 3 bytes/pixel.
+    let (rw, rh) = capped_dimensions(4096, 3072, 2048).expect("4096 > 2048");
+    let resize_charged = record_header_reservation(&mono_4k, Some(2048), "4096x3072 L8 resize");
+    let expected_resize = l8_pooled + rw as usize * rh as usize + 4096 * rh as usize * 16;
+    assert_eq!(resize_charged, expected_resize.max(info.peak_decode_bytes));
 }
 
 #[cfg(feature = "heif")]
@@ -1390,12 +1491,53 @@ async fn heif_fetch_file_charges_retained_input_separately_from_peak() {
         .await
         .expect("local padded AVIF fetch must succeed");
     assert_eq!(file_frame.size(), ImageSize::new(8, 8));
+    let mut owned_file_frame = Arc::try_unwrap(file_frame).unwrap();
+    let owned_file_bytes = std::mem::take(&mut owned_file_frame.raw_bytes);
+    assert_eq!(
+        owned_file_bytes
+            .try_into_mut()
+            .expect("unique file Bytes must yield backing allocation")
+            .capacity(),
+        padded.len(),
+        "read_file_with_limit must compact Vec capacity before storing Bytes"
+    );
     let file_total: usize = file_charges.lock().unwrap().iter().sum();
     assert_eq!(
         file_total,
         padded.len() + info.peak_decode_bytes,
         "fetch_file must cover both retained ImageFrame bytes and libheif DataExtent peak"
     );
+
+    // InlineBytes backed by an overallocated 1 MiB Vec must be compacted to payload length before
+    // storing Bytes so admission does not leave uncharged heap capacity retained.
+    let mut overallocated = Vec::with_capacity(1 << 20);
+    overallocated.extend_from_slice(&padded);
+    let inline_charges = Arc::new(Mutex::new(Vec::new()));
+    let inline_recorded = Arc::clone(&inline_charges);
+    let inline_connector =
+        super::connector_with_local_root(None).with_byte_reservation(move |bytes| {
+            inline_recorded.lock().unwrap().push(bytes);
+            Ok(())
+        });
+    let inline_frame = inline_connector
+        .fetch_image(
+            MediaSource::InlineBytes(overallocated),
+            ImageFetchConfig::default(),
+        )
+        .await
+        .expect("overallocated InlineBytes AVIF fetch must succeed");
+    let mut owned_inline_frame = Arc::try_unwrap(inline_frame).unwrap();
+    let owned_inline_bytes = std::mem::take(&mut owned_inline_frame.raw_bytes);
+    assert_eq!(
+        owned_inline_bytes
+            .try_into_mut()
+            .expect("unique InlineBytes must yield backing allocation")
+            .capacity(),
+        padded.len(),
+        "InlineBytes conversion must compact overallocated Vec capacity"
+    );
+    let inline_total: usize = inline_charges.lock().unwrap().iter().sum();
+    assert_eq!(inline_total, padded.len() + info.peak_decode_bytes);
 
     let peak_only_used = AtomicUsize::new(0);
     let peak_only_connector = super::connector_with_local_root(Some(dir.path()))
@@ -1444,9 +1586,241 @@ async fn heif_fetch_file_charges_retained_input_separately_from_peak() {
 }
 
 #[cfg(feature = "heif")]
+fn build_derived_alpha_avif(wrap_primary_in_grid: bool) -> Vec<u8> {
+    // Valid AV1 frame payloads embedded in SAMPLE_AVIF_GRID (64x64/512x512) and SAMPLE_AVIF_MONOCHROME.
+    let color_obus = &SAMPLE_AVIF_GRID_64X64_512X512_TILE[369..];
+    let mono_obus = &SAMPLE_AVIF_MONOCHROME[SAMPLE_AVIF_MONOCHROME.len() - 29..];
+
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"avif\0\0\0\0avifmif1miaf");
+    let ftyp_box = isobmff_box(*b"ftyp", &ftyp);
+
+    let hdlr_box = full_box(
+        *b"hdlr",
+        0,
+        [0; 3],
+        b"\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    );
+    let primary_id: u16 = if wrap_primary_in_grid { 10 } else { 1 };
+    let pitm_box = full_box(*b"pitm", 0, [0; 3], &primary_id.to_be_bytes());
+
+    let colr_box = isobmff_box(*b"colr", b"nclx\x00\x01\x00\x0d\x00\x06\x80"); // prop 1
+    let mut ispe_64 = vec![0u8; 8];
+    ispe_64[0..4].copy_from_slice(&64u32.to_be_bytes());
+    ispe_64[4..8].copy_from_slice(&64u32.to_be_bytes());
+    let ispe_64_box = full_box(*b"ispe", 0, [0; 3], &ispe_64); // prop 2
+    let av1c_420_box = isobmff_box(*b"av1C", &[0x81, 0x01, 0x0C, 0x00]); // prop 3
+    let pixi_3_box = full_box(*b"pixi", 0, [0; 3], &[3, 8, 8, 8]); // prop 4
+    let auxc_box = full_box(
+        *b"auxC",
+        0,
+        [0; 3],
+        b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0",
+    ); // prop 5
+    let mut ispe_512 = vec![0u8; 8];
+    ispe_512[0..4].copy_from_slice(&512u32.to_be_bytes());
+    ispe_512[4..8].copy_from_slice(&512u32.to_be_bytes());
+    let ispe_512_box = full_box(*b"ispe", 0, [0; 3], &ispe_512); // prop 6
+    let av1c_mono_box = isobmff_box(*b"av1C", &[0x81, 0x00, 0x1C, 0x00]); // prop 7
+    let pixi_1_box = full_box(*b"pixi", 0, [0; 3], &[1, 8]); // prop 8
+
+    let mut ipco_payload = Vec::new();
+    for b in [
+        &colr_box,
+        &ispe_64_box,
+        &av1c_420_box,
+        &pixi_3_box,
+        &auxc_box,
+        &ispe_512_box,
+        &av1c_mono_box,
+        &pixi_1_box,
+    ] {
+        ipco_payload.extend_from_slice(b);
+    }
+    let ipco_box = isobmff_box(*b"ipco", &ipco_payload);
+
+    let mut ipma_payload = Vec::new();
+    let entry_count: u32 = if wrap_primary_in_grid { 4 } else { 3 };
+    ipma_payload.extend_from_slice(&entry_count.to_be_bytes());
+    // item 1: 64x64 4:2:0
+    ipma_payload.extend_from_slice(&1u16.to_be_bytes());
+    ipma_payload.push(4);
+    ipma_payload.extend_from_slice(&[1, 0x82, 0x83, 4]);
+    // item 2: 64x64 grid alpha
+    ipma_payload.extend_from_slice(&2u16.to_be_bytes());
+    ipma_payload.push(3);
+    ipma_payload.extend_from_slice(&[0x82, 0x85, 8]);
+    // item 3: 512x512 mono tile
+    ipma_payload.extend_from_slice(&3u16.to_be_bytes());
+    ipma_payload.push(3);
+    ipma_payload.extend_from_slice(&[0x86, 0x87, 8]);
+    if wrap_primary_in_grid {
+        ipma_payload.extend_from_slice(&10u16.to_be_bytes());
+        ipma_payload.push(3);
+        ipma_payload.extend_from_slice(&[1, 0x82, 4]);
+    }
+    let ipma_box = full_box(*b"ipma", 0, [0; 3], &ipma_payload);
+    let mut iprp_payload = ipco_box;
+    iprp_payload.extend_from_slice(&ipma_box);
+    let iprp_box = isobmff_box(*b"iprp", &iprp_payload);
+
+    let infe = |id: u16, flags: [u8; 3], kind: [u8; 4]| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&kind);
+        p.push(0);
+        full_box(*b"infe", 2, flags, &p)
+    };
+    let mut iinf_payload = Vec::new();
+    let item_count: u16 = if wrap_primary_in_grid { 4 } else { 3 };
+    iinf_payload.extend_from_slice(&item_count.to_be_bytes());
+    let item1_flags = if wrap_primary_in_grid {
+        [0, 0, 1]
+    } else {
+        [0; 3]
+    };
+    iinf_payload.extend_from_slice(&infe(1, item1_flags, *b"av01"));
+    iinf_payload.extend_from_slice(&infe(2, [0, 0, 1], *b"grid"));
+    iinf_payload.extend_from_slice(&infe(3, [0, 0, 1], *b"av01"));
+    if wrap_primary_in_grid {
+        iinf_payload.extend_from_slice(&infe(10, [0; 3], *b"grid"));
+    }
+    let iinf_box = full_box(*b"iinf", 0, [0; 3], &iinf_payload);
+
+    let mut iref_payload = Vec::new();
+    let mut dimg_alpha = Vec::new();
+    dimg_alpha.extend_from_slice(&2u16.to_be_bytes());
+    dimg_alpha.extend_from_slice(&1u16.to_be_bytes());
+    dimg_alpha.extend_from_slice(&3u16.to_be_bytes());
+    iref_payload.extend_from_slice(&isobmff_box(*b"dimg", &dimg_alpha));
+    if wrap_primary_in_grid {
+        let mut dimg_root = Vec::new();
+        dimg_root.extend_from_slice(&10u16.to_be_bytes());
+        dimg_root.extend_from_slice(&1u16.to_be_bytes());
+        dimg_root.extend_from_slice(&1u16.to_be_bytes());
+        iref_payload.extend_from_slice(&isobmff_box(*b"dimg", &dimg_root));
+    }
+    let mut auxl = Vec::new();
+    auxl.extend_from_slice(&2u16.to_be_bytes());
+    auxl.extend_from_slice(&1u16.to_be_bytes());
+    auxl.extend_from_slice(&1u16.to_be_bytes());
+    iref_payload.extend_from_slice(&isobmff_box(*b"auxl", &auxl));
+    let iref_box = full_box(*b"iref", 0, [0; 3], &iref_payload);
+
+    // 1x1 64x64 grid descriptor in idat (shared by id=2 and optionally id=10).
+    let idat_box = isobmff_box(*b"idat", &[0, 0, 0, 0, 0x00, 0x40, 0x00, 0x40]);
+
+    let build_iloc = |offset1: u32, offset3: u32| {
+        let mut p = vec![0x44, 0x00]; // offset_size=4, length_size=4
+        p.extend_from_slice(&item_count.to_be_bytes());
+        // item 1: mdat (construction_method=0)
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        p.extend_from_slice(&offset1.to_be_bytes());
+        p.extend_from_slice(&(color_obus.len() as u32).to_be_bytes());
+        // item 2: idat (construction_method=1)
+        p.extend_from_slice(&2u16.to_be_bytes());
+        p.extend_from_slice(&[0, 1, 0, 0, 0, 1]);
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&8u32.to_be_bytes());
+        // item 3: mdat (construction_method=0)
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        p.extend_from_slice(&offset3.to_be_bytes());
+        p.extend_from_slice(&(mono_obus.len() as u32).to_be_bytes());
+        if wrap_primary_in_grid {
+            p.extend_from_slice(&10u16.to_be_bytes());
+            p.extend_from_slice(&[0, 1, 0, 0, 0, 1]);
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(&8u32.to_be_bytes());
+        }
+        full_box(*b"iloc", 1, [0; 3], &p)
+    };
+
+    let assemble = |iloc_box: Vec<u8>| {
+        let mut meta_payload = Vec::new();
+        meta_payload.extend_from_slice(&hdlr_box);
+        meta_payload.extend_from_slice(&pitm_box);
+        meta_payload.extend_from_slice(&iloc_box);
+        meta_payload.extend_from_slice(&iinf_box);
+        meta_payload.extend_from_slice(&iref_box);
+        meta_payload.extend_from_slice(&iprp_box);
+        meta_payload.extend_from_slice(&idat_box);
+        full_box(*b"meta", 0, [0; 3], &meta_payload)
+    };
+
+    let dummy_iloc = build_iloc(0, 0);
+    let mdat_header_offset = ftyp_box.len() + assemble(dummy_iloc).len() + 8;
+    let iloc_box = build_iloc(
+        mdat_header_offset as u32,
+        (mdat_header_offset + color_obus.len()) as u32,
+    );
+    let meta_box = assemble(iloc_box);
+    let mut mdat_payload = Vec::with_capacity(color_obus.len() + mono_obus.len());
+    mdat_payload.extend_from_slice(color_obus);
+    mdat_payload.extend_from_slice(mono_obus);
+    let mdat_box = isobmff_box(*b"mdat", &mdat_payload);
+
+    let mut out = ftyp_box;
+    out.extend_from_slice(&meta_box);
+    out.extend_from_slice(&mdat_box);
+    out
+}
+
+#[cfg(feature = "heif")]
+fn build_many_item_grid_avif(extra_items: usize) -> Vec<u8> {
+    let mut container = SAMPLE_AVIF_GRID_64X64_512X512_TILE.to_vec();
+    let box_tag = |buf: &[u8], tag: &[u8; 4]| {
+        buf.windows(4)
+            .position(|w| w == tag)
+            .unwrap_or_else(|| panic!("missing tag {tag:?}"))
+    };
+    let add_be_u32 = |buf: &mut [u8], offset: usize, inc: u32| {
+        let val = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) + inc;
+        buf[offset..offset + 4].copy_from_slice(&val.to_be_bytes());
+    };
+
+    let mut extra_infes = Vec::new();
+    for idx in 0..extra_items {
+        let id = u16::try_from(100 + idx).expect("id fits u16");
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(b"grid");
+        p.push(0);
+        extra_infes.extend_from_slice(&full_box(*b"infe", 2, [0, 0, 1], &p));
+    }
+
+    let delta = u32::try_from(extra_infes.len()).expect("delta fits u32");
+    let meta_size = box_tag(&container, b"meta") - 4;
+    let iloc_item2_off = box_tag(&container, b"iloc") + 36;
+    let iinf_tag = box_tag(&container, b"iinf");
+    let iinf_size = iinf_tag - 4;
+    let iinf_end = iinf_size
+        + u32::from_be_bytes(container[iinf_size..iinf_size + 4].try_into().unwrap()) as usize;
+
+    add_be_u32(&mut container, meta_size, delta);
+    add_be_u32(&mut container, iloc_item2_off, delta);
+    add_be_u32(&mut container, iinf_size, delta);
+    let new_count = u16::from_be_bytes(container[iinf_tag + 8..iinf_tag + 10].try_into().unwrap())
+        + extra_items as u16;
+    container[iinf_tag + 8..iinf_tag + 10].copy_from_slice(&new_count.to_be_bytes());
+    container.splice(iinf_end..iinf_end, extra_infes);
+    container
+}
+
+#[cfg(feature = "heif")]
 #[test]
 fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (_, has_av1) = available_codecs();
+    assert_eq!(
+        heif::derived_scratch_bytes(SAMPLE_AVIF_GRID_64X64_512X512_TILE),
+        0,
+        "small single-tile grid must require zero heap metadata scratch"
+    );
     let info =
         heif::read_header_info(SAMPLE_AVIF_GRID_64X64_512X512_TILE).expect("grid AVIF header");
     assert_eq!(info.dimensions, (64, 64));
@@ -1483,8 +1857,8 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
     }
 
     // Repeating the same 512x512 tile ID across an 8x8 grid (64 entries in `iref dimg`) must
-    // count that tile ID's 262_144 pixels only once in `max_image_size_pixels`, matching
-    // `DecodePixelBudget`, rather than inflating the cap to 64 * 262_144 = 16_777_216.
+    // count that tile ID's 262_144 pixels only once in `max_image_size_pixels` and require zero
+    // heap scratch in the derived resolver.
     let mut repeated_grid = SAMPLE_AVIF_GRID_64X64_512X512_TILE.to_vec();
     let extra_refs = 63usize;
     let delta = u32::try_from(extra_refs * 2).expect("delta fits u32");
@@ -1515,6 +1889,11 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
         .collect();
     repeated_grid.splice(dimg_tag + 10..dimg_tag + 10, extra_bytes);
 
+    assert_eq!(
+        heif::derived_scratch_bytes(&repeated_grid),
+        0,
+        "repeated single-tile grid must require zero heap metadata scratch"
+    );
     let repeated_est =
         heif::test_peak_estimate(&repeated_grid).expect("repeated-tile grid header must parse");
     assert!(
@@ -1531,6 +1910,107 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
             .expect("8x8 repeated-tile grid must decode within budget");
         assert_eq!((decoded.width(), decoded.height()), (64, 64));
     }
+
+    // Containers exceeding the inline item limit must pre-reserve exact derived scratch before
+    // header parsing allocates.
+    let many_item_grid = build_many_item_grid_avif(24);
+    let scratch = heif::derived_scratch_bytes(&many_item_grid);
+    assert!(
+        scratch > 0,
+        "24 extra infe items must spill to pre-reserved heap scratch"
+    );
+    let pre_only = AtomicUsize::new(0);
+    let reject_before_scratch = |additional: usize| {
+        let total = pre_only.fetch_add(additional, Ordering::Relaxed) + additional;
+        if total < many_item_grid.len() + scratch {
+            Ok(())
+        } else {
+            Err("request budget exhausted before metadata scratch".to_string())
+        }
+    };
+    let err = read_image_header(
+        &many_item_grid,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        Some(&reject_before_scratch),
+    )
+    .expect_err("budget below container + scratch must fail before header parsing");
+    assert!(
+        matches!(err, MediaConnectorError::InputBudgetExhausted(_)),
+        "expected InputBudgetExhausted, got {err:?}"
+    );
+    assert_eq!(
+        record_header_reservation(&many_item_grid, None, "24-item grid total admission"),
+        heif::read_header_info(&many_item_grid)
+            .expect("many-item grid header")
+            .peak_decode_bytes
+    );
+}
+
+#[cfg(feature = "heif")]
+#[test]
+fn heif_derived_alpha_adds_live_primary_planes() {
+    use libheif_rs::{Chroma, ColorSpace};
+
+    // Standalone 512x512 monochrome alpha tile decode peak (inside the 64x64 alpha grid).
+    let alpha_tile_layout = heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (512, 512),
+            out_dims: (512, 512),
+            color_space: ColorSpace::Monochrome,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::L8,
+        has_alpha: false,
+        alpha: None,
+        coded_item_bytes: 0,
+    };
+    let alpha_grid_canvas = heif::libheif_plane_alloc_bytes(64, 64, 1);
+    let tile_peak =
+        heif::estimate_peak_decode_bytes_for_layout(alpha_tile_layout).pixel_decode_bytes;
+    let standalone_alpha_grid_peak = alpha_grid_canvas + tile_peak;
+
+    // 64x64 4:2:0 primary planes kept live in `ImageItem::decode_image` alongside alpha decode:
+    // coded 4:2:0 (`Y` + `Cb` + `Cr`) + post-transform `4:4:4` upsampled primary (`3 * 64x64`).
+    let expected_primary_retained = (heif::libheif_plane_alloc_bytes(64, 64, 1)
+        + heif::libheif_plane_alloc_bytes(32, 32, 1) * 2)
+        + heif::libheif_plane_alloc_bytes(64, 64, 1) * 3;
+    let no_alpha_64 = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (64, 64),
+            out_dims: (64, 64),
+            color_space: ColorSpace::YCbCr(Chroma::C420),
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::Rgb8,
+        has_alpha: false,
+        alpha: None,
+        coded_item_bytes: 0,
+    });
+    assert!(no_alpha_64.pixel_decode_bytes < standalone_alpha_grid_peak);
+
+    // Root 64x64 4:2:0 with a 64x64 grid alpha backed by a 512x512 monochrome tile.
+    let root_container = build_derived_alpha_avif(false);
+    let root_est = heif::test_peak_estimate(&root_container).expect("root derived alpha header");
+    assert_eq!(
+        root_est.pixel_decode_bytes,
+        expected_primary_retained + standalone_alpha_grid_peak,
+        "root derived alpha must add retained 64x64 4:2:0 primary planes alongside alpha grid"
+    );
+
+    // Child 64x64 4:2:0 with derived grid alpha nested inside an outer 64x64 1x1 `grid`.
+    let child_container = build_derived_alpha_avif(true);
+    let child_est =
+        heif::test_peak_estimate(&child_container).expect("nested child derived alpha header");
+    let outer_grid_canvas =
+        heif::libheif_plane_alloc_bytes(64, 64, 1) * 3 + heif::libheif_plane_alloc_bytes(64, 64, 1);
+    assert_eq!(
+        child_est.pixel_decode_bytes,
+        outer_grid_canvas + expected_primary_retained + standalone_alpha_grid_peak,
+        "child derived alpha must add its retained 64x64 4:2:0 planes inside parent grid estimate"
+    );
 }
 
 #[cfg(not(feature = "heif"))]

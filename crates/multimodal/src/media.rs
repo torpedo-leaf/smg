@@ -519,7 +519,10 @@ impl From<MediaSource> for FetchSource {
             MediaSource::Url(url) => Self::Url(url),
             MediaSource::DataUrl(url) => Self::DataUrl(url),
             MediaSource::Base64 { media_type, data } => Self::Base64 { media_type, data },
-            MediaSource::InlineBytes(bytes) => Self::InlineBytes(Bytes::from(bytes)),
+            MediaSource::InlineBytes(mut bytes) => {
+                bytes.shrink_to_fit();
+                Self::InlineBytes(Bytes::from(bytes))
+            }
             MediaSource::File(path) => Self::File(path),
         }
     }
@@ -752,8 +755,9 @@ impl MediaConnector {
                 )?;
                 Ok((bytes.into(), RawFetchSource::DataUrl))
             }
-            MediaSource::InlineBytes(bytes) => {
+            MediaSource::InlineBytes(mut bytes) => {
                 ensure_input_byte_limit(bytes.len(), limit, media)?;
+                bytes.shrink_to_fit();
                 Ok((bytes.into(), RawFetchSource::InlineBytes))
             }
             MediaSource::File(path) => {
@@ -1398,12 +1402,13 @@ async fn read_file_with_limit(
     // Read at most one byte beyond the limit. The post-read exact check also
     // covers a file growing after the metadata check.
     let mut reader = file.take(limit_u64.saturating_add(1));
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(len.saturating_add(1)).unwrap_or(0));
     reader
         .read_to_end(&mut bytes)
         .await
         .map_err(MediaConnectorError::Io)?;
     ensure_input_byte_limit(bytes.len(), limit, media)?;
+    bytes.shrink_to_fit();
     Ok(Bytes::from(bytes))
 }
 
@@ -7517,18 +7522,20 @@ fn read_image_header_with_source(
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
-    // Reserve container bytes before `libheif` opens a HEIF/HEIC/AVIF header so embedded ICC
-    // profiles (`libheif/nclx.cc:407-432`) and `mini` boxes (`mini.cc:50`) cannot allocate
-    // working memory when the request has no remaining budget.
+    // Reserve container bytes and any heap derived-metadata scratch before `libheif` opens a
+    // HEIF/HEIC/AVIF header so embedded ICC profiles (`libheif/nclx.cc:407-432`), `mini` boxes
+    // (`mini.cc:50`), and large derived item graphs cannot allocate working memory uncharged.
     #[cfg(feature = "heif")]
-    let pre_reserved_bytes = if reserve.is_some() && heif::is_heif_container(bytes) {
-        reserve_input_bytes(reserve, bytes.len())?;
-        bytes.len()
-    } else {
-        0
-    };
+    let (pre_reserved_bytes, pre_scratch_bytes) =
+        if reserve.is_some() && heif::is_heif_container(bytes) {
+            let scratch = heif::derived_scratch_bytes(bytes);
+            reserve_input_bytes(reserve, bytes.len().saturating_add(scratch))?;
+            (bytes.len().saturating_add(scratch), scratch)
+        } else {
+            (0, 0)
+        };
     #[cfg(not(feature = "heif"))]
-    let pre_reserved_bytes = 0;
+    let (pre_reserved_bytes, pre_scratch_bytes) = (0usize, 0usize);
     // The JPEG decoder copies all it is handed before it reads the header,
     // so it is handed the part before the first scan, which holds the size
     // and the orientation tag. Where that part does not read, the whole file
@@ -7565,8 +7572,13 @@ fn read_image_header_with_source(
                 .map_or(0, term)
                 .max(term((stored_width, stored_height)))
         };
-        // Native JPEG can emit RGB from a grayscale header.
-        let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
+        // Native JPEG can emit RGB from a grayscale header; HEIF emits the exact channels of
+        // its reported `OutputFormat::color_type()` (`L8`, `Rgb8`, or `Rgba8`).
+        let bytes_per_pixel = if heif_peak_decode_bytes.is_some() {
+            usize::from(color.bytes_per_pixel())
+        } else {
+            usize::from(color.bytes_per_pixel()).max(3)
+        };
         let pixels = |bytes_per_pixel: usize| larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
         // The pixels of the frame the decode reads, which libjpeg-turbo writes
         // four bytes a pixel for a frame of four components before it narrows
@@ -7649,7 +7661,7 @@ fn read_image_header_with_source(
         let remaining_bytes = if retained_input_charged || heif_peak_decode_bytes.is_none() {
             peak_bytes.saturating_sub(pre_reserved_bytes)
         } else {
-            peak_bytes
+            peak_bytes.saturating_sub(pre_scratch_bytes)
         };
         if remaining_bytes > 0 {
             reserve_input_bytes(reserve, remaining_bytes)?;
