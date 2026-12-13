@@ -5521,6 +5521,102 @@ async fn polled_channel_state_guards_mixed_widths_contradicting_ids_and_retracti
         "pushes from [0, 2] after partial poll [2] must verify at width 2"
     );
 
+    // 2b. When [0, 1] changes to [0, 2] at the same width while only stale rank
+    // 1 was on file, a partial poll naming [2] must clear rank 1's cached
+    // observed_width so [1, 2] cannot certify until rank 1 is observed again.
+    let w_swap_stale = ready_grpc_worker("grpc://partial-swap-stale:9000", "m");
+    registry.register(Arc::clone(&w_swap_stale)).unwrap();
+    let mut swap_stale_poll1 = vec![(Arc::clone(&w_swap_stale), Some(poll_of(2, &[0, 1])))];
+    monitor.reconcile_engine(&mut swap_stale_poll1, t0);
+    monitor.apply_pushed_load(&w_swap_stale, 1, &pushed(1).dp_rank_count(2), t1);
+    let mut swap_stale_poll2 = vec![(Arc::clone(&w_swap_stale), Some(poll_of(2, &[2])))];
+    monitor.reconcile_engine(&mut swap_stale_poll2, t2);
+    monitor.apply_pushed_load(
+        &w_swap_stale,
+        2,
+        &pushed(1).dp_rank_count(2),
+        t2 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_swap_stale.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "stale rank 1 retained across a contradicting partial poll must not verify [1, 2]"
+    );
+    let mut delayed_swap_push = pushed(1).dp_rank_count(2);
+    delayed_swap_push.age = Duration::from_millis(80);
+    monitor.apply_pushed_load(
+        &w_swap_stale,
+        1,
+        &delayed_swap_push,
+        t2 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_swap_stale.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "delayed push from retired rank 1 predating the ID contradiction must not verify [1, 2]"
+    );
+
+    // 2c. Overlapping partial polls whose union exceeds the managed width must
+    // retain every distinct rank ID from the latest poll rather than draining
+    // ranks that the latest poll already named.
+    let w_overlap3 = ready_grpc_worker("grpc://partial-overlap3:9000", "m");
+    registry.register(Arc::clone(&w_overlap3)).unwrap();
+    for (step, ranks) in [
+        (t0, &[0, 1][..]),
+        (t0 + Duration::from_millis(10), &[1, 3][..]),
+        (t1, &[1, 4][..]),
+    ] {
+        let mut poll = vec![(Arc::clone(&w_overlap3), Some(poll_of(3, ranks)))];
+        monitor.reconcile_engine(&mut poll, step);
+    }
+    for rank in [0, 3, 4] {
+        monitor.apply_pushed_load(&w_overlap3, rank, &pushed(1).dp_rank_count(3), t2);
+    }
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_overlap3.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "overlapping width-3 polls [0,1], [1,3], [1,4] must still require rank 1"
+    );
+
+    let w_overlap4 = ready_grpc_worker("grpc://partial-overlap4:9000", "m");
+    registry.register(Arc::clone(&w_overlap4)).unwrap();
+    let mut overlap4_poll1 = vec![(Arc::clone(&w_overlap4), Some(poll_of(4, &[0, 1, 2])))];
+    monitor.reconcile_engine(&mut overlap4_poll1, t0);
+    let mut overlap4_poll2 = vec![(Arc::clone(&w_overlap4), Some(poll_of(4, &[2, 3, 4])))];
+    monitor.reconcile_engine(&mut overlap4_poll2, t1);
+    for rank in [0, 1, 3, 4] {
+        monitor.apply_pushed_load(&w_overlap4, rank, &pushed(1).dp_rank_count(4), t2);
+    }
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_overlap4.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "overlapping width-4 polls [0,1,2], [2,3,4] must still require rank 2"
+    );
+
     // 3. A zero-rank retraction at t1 (including `dp_rank_count_unverified: true`
     // as emitted by real servicers when no ranks report) clears cached [5] and
     // blocks an older poll from t0 from restoring [5], letting rank 6 verify at t2.
@@ -5545,6 +5641,121 @@ async fn polled_channel_state_guards_mixed_widths_contradicting_ids_and_retracti
             .verified_dp_rank_count(),
         Some(1),
         "retracted rank [5] must not block rank 6 after an unverified zero-count empty poll"
+    );
+
+    // 3b. Conversely, an older zero-rank retraction started at t0 must not clear
+    // a newer width-1 poll [5] from t1, so rank 6 stays unverified.
+    let w_retract_old_empty = ready_grpc_worker("grpc://retract-old-empty:9000", "m");
+    registry.register(Arc::clone(&w_retract_old_empty)).unwrap();
+    let mut retract_newer = vec![(Arc::clone(&w_retract_old_empty), Some(poll_of(1, &[5])))];
+    monitor.reconcile_engine(&mut retract_newer, t1);
+    let mut old_retract_msg = poll_of(0, &[]);
+    old_retract_msg.dp_rank_count_unverified = true;
+    let mut older_empty = vec![(Arc::clone(&w_retract_old_empty), Some(old_retract_msg))];
+    monitor.reconcile_engine(&mut older_empty, t0);
+    monitor.apply_pushed_load(&w_retract_old_empty, 6, &pushed(1).dp_rank_count(1), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_retract_old_empty.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "older retraction must not clear cached [5] from a newer poll"
+    );
+
+    // 3c. Delayed width-1 pushes sampled before a zero-rank retraction (both
+    // pre-push and on an existing file) must not restore a retracted rank.
+    let mut delayed_pre_retract = pushed(1).dp_rank_count(1);
+    delayed_pre_retract.age = Duration::from_millis(80);
+
+    let w_retract_pre_push = ready_grpc_worker("grpc://retract-delayed-first:9000", "m");
+    registry.register(Arc::clone(&w_retract_pre_push)).unwrap();
+    let mut first_retract = poll_of(0, &[]);
+    first_retract.dp_rank_count_unverified = true;
+    let mut first_retract_engine = vec![(Arc::clone(&w_retract_pre_push), Some(first_retract))];
+    monitor.reconcile_engine(&mut first_retract_engine, t1);
+    monitor.apply_pushed_load(
+        &w_retract_pre_push,
+        5,
+        &delayed_pre_retract,
+        t1 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_retract_pre_push.url())
+            .is_none_or(|load| load.verified_dp_rank_count().is_none()),
+        "delayed pre-retraction first push must not verify or restore retracted rank 5"
+    );
+    monitor.apply_pushed_load(&w_retract_pre_push, 6, &pushed(1).dp_rank_count(1), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_retract_pre_push.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(1),
+        "post-retraction push from rank 6 must verify cleanly without stale rank 5 on file"
+    );
+
+    let w_retract_existing = ready_grpc_worker("grpc://retract-delayed-file:9000", "m");
+    registry.register(Arc::clone(&w_retract_existing)).unwrap();
+    monitor.apply_pushed_load(&w_retract_existing, 5, &pushed(1).dp_rank_count(1), t0);
+    let mut second_retract = poll_of(0, &[]);
+    second_retract.dp_rank_count_unverified = true;
+    let mut second_retract_engine = vec![(Arc::clone(&w_retract_existing), Some(second_retract))];
+    monitor.reconcile_engine(&mut second_retract_engine, t1);
+    monitor.apply_pushed_load(
+        &w_retract_existing,
+        5,
+        &delayed_pre_retract,
+        t1 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_retract_existing.url())
+            .is_none_or(|load| load.verified_dp_rank_count().is_none()),
+        "delayed pre-retraction push on an existing file must not verify retracted rank 5"
+    );
+
+    // 3d. In-flight delayed pre-retraction push arriving at t1 + 10ms (with
+    // width_at = t1 - 70ms < t1) while the t1 zero-rank retraction poll is
+    // in flight must still be retracted when the t1 poll finishes so rank 6
+    // verifies cleanly at t2.
+    let w_retract_in_flight = ready_grpc_worker("grpc://retract-inflight:9000", "m");
+    registry.register(Arc::clone(&w_retract_in_flight)).unwrap();
+    monitor.apply_pushed_load(
+        &w_retract_in_flight,
+        5,
+        &delayed_pre_retract,
+        t1 + Duration::from_millis(10),
+    );
+    let mut inflight_retract = poll_of(0, &[]);
+    inflight_retract.dp_rank_count_unverified = true;
+    let mut inflight_retract_engine =
+        vec![(Arc::clone(&w_retract_in_flight), Some(inflight_retract))];
+    monitor.reconcile_engine(&mut inflight_retract_engine, t1);
+    monitor.apply_pushed_load(&w_retract_in_flight, 6, &pushed(1).dp_rank_count(1), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_retract_in_flight.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(1),
+        "in-flight delayed pre-retraction rank 5 must be removed by retraction t1 so rank 6 verifies"
     );
 
     // 4. A partial-poll width change (`3 -> 2`) without cached `authoritative_ranks`

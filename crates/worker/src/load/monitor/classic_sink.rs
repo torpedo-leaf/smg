@@ -24,15 +24,20 @@ use crate::{
     worker::WorkerLoadResponse,
 };
 
+#[derive(Clone, Copy)]
+struct RankReceipt {
+    received_at: Instant,
+    sampled_at: Instant,
+}
+
 pub(super) struct ClassicLoadSink<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     load_consumer: Arc<dyn LoadConsumer>,
     worker_load_manager: Arc<WorkerLoadManager>,
-    /// When each rank of a worker last pushed a load record, by receipt:
-    /// the tick's poll decision reads it (see [`PollMode`]). Keyed by the
-    /// worker's URL, a string the host registered, and every record looks
-    /// its worker up: it hashes with FxHash.
-    pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, Instant>>>,
+    /// When each rank of a worker last pushed a load record: `received_at` drives
+    /// [`PollMode`] stream liveness, while `sampled_at` (`received_at - age`) orders
+    /// pushes against polls in [`Self::merge`]. Keyed by the worker's URL.
+    pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, RankReceipt>>>,
 }
 
 impl<G: Generation> ClassicLoadSink<G> {
@@ -59,17 +64,29 @@ impl<G: Generation> ClassicLoadSink<G> {
         rank: i32,
         report: &WorkerLoadResponse,
         received_at: Instant,
+        sampled_at: Instant,
         version: Option<(u64, u64)>,
     ) {
         let url = worker.url();
-        // The receipt proves the stream works regardless of the engine's clock.
+        let receipt = RankReceipt {
+            received_at,
+            sampled_at,
+        };
+        // The receipt proves the stream works regardless of the engine's clock;
+        // `sampled_at` stays monotonic so delayed records never beat newer polls.
         // Copy the key only for the first record.
         {
             let mut receipts = self.pushed_at.lock();
             if let Some(ranks) = receipts.get_mut(url) {
-                ranks.insert(rank, received_at);
+                ranks
+                    .entry(rank)
+                    .and_modify(|prev| {
+                        prev.received_at = prev.received_at.max(received_at);
+                        prev.sampled_at = prev.sampled_at.max(sampled_at);
+                    })
+                    .or_insert(receipt);
             } else {
-                receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+                receipts.insert(url.to_string(), BTreeMap::from([(rank, receipt)]));
             }
         }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
@@ -133,7 +150,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(ranks) if !ranks.is_empty() => {
                 let fresh = ranks
                     .values()
-                    .all(|&at| now.saturating_duration_since(at) < interval);
+                    .all(|receipt| now.saturating_duration_since(receipt.received_at) < interval);
                 if fresh {
                     PollMode::Suppressed
                 } else {
@@ -181,7 +198,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         for row in &report.loads {
             let pushed_since = receipts
                 .and_then(|times| times.get(&row.dp_rank))
-                .is_some_and(|&at| at >= polled_at);
+                .is_some_and(|receipt| receipt.sampled_at >= polled_at);
             if pushed_since {
                 ranks.newer.push(row.dp_rank);
             } else if lists_ranks && !load.loads.iter().any(|entry| entry.dp_rank == row.dp_rank) {
@@ -257,7 +274,14 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         received_at: Instant,
         _sampled_at: Instant,
     ) {
-        self.record_at(worker, rank, report, received_at, self.version());
+        self.record_at(
+            worker,
+            rank,
+            report,
+            received_at,
+            received_at,
+            self.version(),
+        );
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode {
