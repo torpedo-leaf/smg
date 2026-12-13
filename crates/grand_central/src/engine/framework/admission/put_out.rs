@@ -49,7 +49,7 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
@@ -281,6 +281,20 @@ pub(crate) struct Carried {
     pub(crate) under: Option<u64>,
 }
 
+/// Shared handoff state for one evicted [`Listed`] across its placement end
+/// and any live `WorkerLoadGuard` drops, ensuring one eviction grants at most
+/// one turn and records at most one owed room.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Handoff {
+    /// No ticket has taken the evicted room yet and no owed room is recorded.
+    #[default]
+    Pending,
+    /// A final end recorded one owed room on the listing's list.
+    Owed,
+    /// The evicted room was handed to a waiting ticket (or the room ended).
+    Done,
+}
+
 /// One listed request: its band, its part, the workers that part stands
 /// on, and its mark.
 #[derive(Debug)]
@@ -296,6 +310,16 @@ pub(crate) struct Listed {
     /// The pools of `pools` on which the request stands booked or its side
     /// is counted. A side's end clears its pool independently of the other side.
     holding: AtomicU8,
+    /// The pools of `pools` whose dispatch has already been recorded in
+    /// `DispatchCredit`: unsent bookings have no issued TTL credit yet, so
+    /// cancelling them removes their entire booking from `load.on`.
+    sent: AtomicU8,
+    /// Live `WorkerLoadGuard`s (primary plus any extra guards of a single
+    /// batch) currently held on this listed request under `sent.in_flight`.
+    live_guards: AtomicU32,
+    /// Serializes evicted-room handoff across the placement's end and live
+    /// guard drops so one eviction hands or owes at most one room.
+    handoff: Mutex<Handoff>,
     /// A listing must not keep a departed membership alive.
     on: [Option<Weak<WorkerLoad>>; 2],
     /// Its class and its shard: where its count stands.
@@ -364,6 +388,47 @@ impl Listed {
     /// What its put-back's ticket reads of its first decision.
     pub(crate) const fn carried(&self) -> Carried {
         self.carried
+    }
+
+    /// Whether the request was put out by an arrival (ahead of or behind its
+    /// first byte).
+    pub(crate) fn was_put_out(&self) -> bool {
+        self.mark.was_put_out()
+    }
+
+    /// Marks `side`'s pool as dispatched so finite `sent_ttl_ms` preemption
+    /// treats it as an issued TTL credit rather than an unsent booking.
+    pub(crate) fn mark_sent(&self, side: Side) {
+        let pool = self.pool_sent_by(side);
+        if pool != 0 {
+            self.sent.fetch_or(pool, AcqRel);
+        }
+    }
+
+    /// Whether `pool` has already dispatched into `DispatchCredit`.
+    fn sent_on(&self, pool: usize) -> bool {
+        self.sent.load(Acquire) & (1 << pool) != 0
+    }
+
+    /// Records a live `WorkerLoadGuard` acquired on this listed single request.
+    pub(crate) fn guard_added(&self) {
+        self.live_guards.fetch_add(1, SeqCst);
+    }
+
+    /// Records the release of a `WorkerLoadGuard` on this listed single request
+    /// ahead of lowering the worker's in-flight load.
+    pub(crate) fn guard_removed(&self) {
+        self.live_guards.fetch_sub(1, SeqCst);
+    }
+
+    /// Number of live `WorkerLoadGuard`s currently held on this listed request.
+    pub(crate) fn live_guards(&self) -> u32 {
+        self.live_guards.load(SeqCst)
+    }
+
+    /// Serializes eviction handoff across the placement end and live guard drops.
+    pub(crate) fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
+        self.handoff.lock()
     }
 
     /// Whether an arrival put the request out ahead of its first byte: no
@@ -666,6 +731,9 @@ impl List {
             parts: [part; 2].map(|part| AtomicU64::new(Listed::packed(part))),
             pools,
             holding: AtomicU8::new(pools),
+            sent: AtomicU8::new(pools & DECODES),
+            live_guards: AtomicU32::new(0),
+            handoff: Mutex::new(Handoff::Pending),
             on,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
@@ -933,17 +1001,25 @@ impl Restated {
         *self.0.lock() = (reported, sends);
     }
 
-    /// Remove whole units before weighing. Any credit left applies to the report.
-    fn without(
-        &self,
-        off: (i64, i64, i64),
-        weighed: impl Fn([f64; 3]) -> f64,
-    ) -> ((f64, f64), f64) {
+    /// Remove whole units before weighing. Any credit left on dispatch-credit
+    /// terms applies to the report (capped at `reported` so cleared sends
+    /// cannot fabricate credit against remaining `sent.in_flight` load).
+    fn without(&self, off: [i64; 3], weighed: impl Fn([f64; 4]) -> f64) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
-        let off = [off.0, off.1, off.2];
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
-        let sends = weighed(left.map(|n| n.max(0) as f64));
-        let credit = weighed(left.map(|n| (-n).max(0) as f64));
+        let sends = weighed([
+            left[0].max(0) as f64,
+            left[1].max(0) as f64,
+            left[2].max(0) as f64,
+            0.0,
+        ]);
+        let credit = weighed([
+            (-left[0]).max(0) as f64,
+            (-left[1]).max(0) as f64,
+            (-left[2]).max(0) as f64,
+            0.0,
+        ])
+        .min(reported);
         ((reported + sends, sends), credit)
     }
 }
@@ -958,6 +1034,7 @@ impl LoadLimits {
         &self,
         load: &WorkerLoad,
         level: usize,
+        listed: &Listed,
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
@@ -966,11 +1043,35 @@ impl LoadLimits {
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }
+        // Read `sent_on` and `live_guards` after `turn` so a guard release that
+        // already lowered `worker.load()` before this restate is reflected here.
+        let dispatched = listed.sent_on(pool);
+        let live_guards = if pool == 0 {
+            i64::from(listed.live_guards())
+        } else {
+            0
+        };
+        let off_if = if pool != 0 {
+            0
+        } else if dispatched {
+            live_guards
+        } else {
+            // An unsent placement may already hold multiple `ahead` /
+            // `guard_ahead` guards before dispatch; evicting it releases all
+            // of them (or its unsent booking unit when no guard exists yet).
+            off.0.max(live_guards)
+        };
         let entries = &self.hold.entries;
         let on = load.on.read();
         let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
+        let on_if = if pool == 0 && load.live_worker.is_some() {
+            load.in_flight()
+        } else {
+            0
+        };
+        let stays_if = (on_if - off_if).max(0);
         let rules = self.readings(load);
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
@@ -980,32 +1081,68 @@ impl LoadLimits {
             }
             let (whole, cap) = stated.read();
             let marks = rule.marks(entries, level, cap);
+            let counts_free = rule.reads_dispatch_credits() && rule.counts_take_ends();
+            let frees_in_flight = rule.terms.in_flight != 0.0 && off_if > 0;
+            // On a rule mixing `sent.in_flight` with a finite `sent_ttl_ms`, an
+            // unsent booking has no issued TTL credit yet: cancelling it removes
+            // the entire booking from `load.on` via `Booking::ends`.
+            let booking_free = counts_free || (frees_in_flight && !dispatched);
+            let ends_free = booking_free || frees_in_flight;
+            let drop = [
+                if counts_free { rest.0 } else { 0 },
+                if counts_free { rest.1 } else { 0 },
+                if counts_free { rest.2 } else { 0 },
+            ];
             let (held, credit) = match &stated.before_end {
-                Some(before) if rest != (0, 0, 0) => before.without(rest, |n| rule.weighed(n)),
+                Some(before) if drop != [0, 0, 0] => {
+                    before.without(drop, |n| rule.weighed_units(n))
+                }
                 _ => (whole, 0.0),
             };
-            let added = rule.added(stays);
-            let back = self.is_back(marks, held, added, self.each() * credit);
-            let ends_free = rule.ends_free();
+            // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
+            // credits stay until expiry while `sent.in_flight` drops with the guards.
+            let added = if booking_free {
+                rule.weighed_units([
+                    stays.0 as f64,
+                    stays.1 as f64,
+                    stays.2 as f64,
+                    if frees_in_flight {
+                        stays_if as f64
+                    } else {
+                        on_if as f64
+                    },
+                ])
+            } else if frees_in_flight {
+                rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, stays_if as f64])
+            } else {
+                rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
+            };
+            let back_credit = credit * self.report_weight(held, added);
+            let back = self.is_back(marks, held, added, back_credit);
             // The arrival's turn tests its part as `takes` does, with this request's end off
             // where the rule lets an end go: one that keeps its sends to their expiry keeps it.
             let takes = sized.is_none_or(|part| {
                 let part = rule.added(self.counted(pool, part));
-                let (held, added, credit) = if ends_free {
-                    (held, added, credit)
-                } else {
-                    (whole, rule.added(on), 0.0)
-                };
                 if fits(part, cap, 0.0) {
                     fits(held.0 + added + part, marks.0, credit)
                 } else {
-                    self.is_back(marks, held, added, self.each() * credit)
+                    self.is_back(marks, held, added, back_credit)
                 }
             });
             (!over || ends_free && back) && takes
         });
-        // A restate that ran inside the reads moved its sends between them.
-        frees && load.restating.load(SeqCst) == turn
+        // Reject the snapshot if a restate ran or the listing's guard/dispatch
+        // state moved between the reads.
+        let unchanged = load.restating.load(SeqCst) == turn
+            && (pool != 0
+                || (listed.sent_on(pool) == dispatched
+                    && i64::from(listed.live_guards()) == live_guards));
+        frees && unchanged
+    }
+
+    /// Whether any load limit rule of these limits names `sent.in_flight`.
+    pub(crate) fn reads_in_flight(&self) -> bool {
+        self.rules.iter().any(|rule| rule.terms.in_flight != 0.0)
     }
 
     /// The list of the requests an arrival may put out: `None` under
@@ -1043,6 +1180,7 @@ impl LoadLimits {
         };
         let part = Listed::packed(Part { tokens, uncached });
         listed.parts[usize::from(pool == DECODES)].store(part, Relaxed);
+        listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
     }
 
@@ -1080,7 +1218,7 @@ impl LoadLimits {
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, off, asked))
+            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
         })
     }
 
@@ -1207,8 +1345,15 @@ impl Admitted {
 }
 
 impl LoadLimitRule {
-    /// A time-limited count keeps its sends until their expiry, even after an end.
-    fn ends_free(&self) -> bool {
+    /// Whether every dispatch credit this rule reads releases on request end.
+    /// A time-limited count (`sent_ttl_ms`) keeps its sends until expiry.
+    /// Whether the load limit's sum names any dispatch-credit term
+    /// (`sent.requests`, `sent.tokens`, or `sent.uncached_tokens`).
+    fn reads_dispatch_credits(&self) -> bool {
+        self.terms.sent_requests != 0.0 || self.terms.sent_tokens != 0.0 || self.uncached != 0.0
+    }
+
+    fn counts_take_ends(&self) -> bool {
         let counts = [&self.sent, &self.untold, &self.left];
         counts.into_iter().flatten().all(|count| count.takes_ends())
     }

@@ -436,7 +436,7 @@ impl LoadLimits {
                 return true;
             }
             let (held, cap) = stated.read();
-            let added = rule.added(load.on.read());
+            let added = rule.added_on(load);
             let marks = rule.marks(&self.hold.entries, level, cap);
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -474,7 +474,7 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let load = used + rule.added(member.on.read());
+            let load = used + rule.added_on(&member);
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
             } else {
@@ -489,7 +489,7 @@ impl LoadLimits {
         let measure = Measure {
             room,
             whole,
-            request: rule.terms.sent_requests,
+            request: rule.terms.sent_requests + rule.terms.in_flight,
             token: rule.terms.sent_tokens,
             uncached: rule.uncached,
             pool: 1 << rule.pool,
@@ -615,6 +615,9 @@ struct Booking {
     /// stands with no pool left too: a call that takes no decode puts
     /// the part on its worker again from it ([`Admitted::books_again`]).
     asked: bool,
+    /// State of this single booking's `sent.in_flight` unsent unit once a
+    /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
+    in_flight: Option<super::UnsentInFlight>,
 }
 
 impl Booking {
@@ -669,10 +672,23 @@ impl Booking {
     fn ends(&mut self, pools: u8) {
         let ending = self.pools & pools;
         self.pools &= !pools;
+        let release_first_in_flight = if ending & FIRST_POOL != 0 {
+            match self.in_flight.take() {
+                None => true,
+                Some(super::UnsentInFlight::Taken) => false,
+                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
+            }
+        } else {
+            false
+        };
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    member.unpicked(self.part, self.left_in(pool));
+                    member.unpicked(
+                        self.part,
+                        self.left_in(pool),
+                        pool == 0 && release_first_in_flight,
+                    );
                 }
             }
         }
@@ -692,14 +708,27 @@ impl Booking {
         }
         self.pools &= !pool;
         let at = usize::from(pool == DECODES);
+        let release_in_flight = if pool == FIRST_POOL {
+            match self.in_flight.take() {
+                None => true,
+                Some(super::UnsentInFlight::Taken) => false,
+                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(false),
+            }
+        } else {
+            false
+        };
         let Some(member) = self.on.get(at).and_then(Option::as_ref) else {
             return false;
         };
         let left = self.left_in(at);
         let memberships = member.memberships(went);
         if memberships == 0 {
-            member.unpicked(self.part, left);
+            member.unpicked(self.part, left, release_in_flight);
             return false;
+        }
+        if release_in_flight && member.load.live_worker.is_some() {
+            member.load.add_unsent(-1);
+            member.rejudged();
         }
         member.went((self.part, left), (part, member.left_of(part, held)));
         if memberships > 1 {
@@ -945,6 +974,7 @@ impl Admitted {
             pools,
             to_send: false,
             asked: false,
+            in_flight: None,
         };
         // One read of the table of senders serves both pools.
         let senders = self.senders.load();
@@ -1419,6 +1449,149 @@ impl Admitted {
             Some(charged) => self.untrued(charged, now),
             None => {}
         }
+    }
+
+    /// Moves a single booking's unsent `sent.in_flight` unit under `key` into
+    /// the primary guard that `make_guard` makes (it raises `worker.load()`),
+    /// in one change that no read of the member's live count sees half of, and
+    /// judges the worker's other `sent.in_flight` members by the guard at once.
+    ///
+    /// With `is_ahead`, answers the pairing a
+    /// [`Placed::ahead`](crate::tracking::Placed::ahead) guard keeps: a later
+    /// `ahead()` guard of a booking whose earlier one lives joins that pairing
+    /// as an extra guard, and moves nothing. A guard that pairs with no
+    /// booking (none, or one whose unit a live guard carries already) is an
+    /// extra guard: every `sent.in_flight` member of its worker is judged by
+    /// it.
+    pub(crate) fn pair_primary_guard<R>(
+        &self,
+        key: Option<Key>,
+        target: Option<(WorkerId, u16)>,
+        is_ahead: bool,
+        make_guard: impl FnOnce() -> R,
+    ) -> (R, Option<super::AheadState>, bool) {
+        if !self.reads_in_flight {
+            return (make_guard(), None, false);
+        }
+        if let Some(key) = key {
+            let _defer = super::defer_in_flight_observers();
+            let mut kept = self.bookings.of(key).lock();
+            let paired = kept
+                .booked
+                .get_mut(&key)
+                .filter(|booking| booking.pools & FIRST_POOL != 0)
+                .and_then(|booking| {
+                    let member = booking.on[0].clone()?;
+                    member
+                        .load
+                        .live_worker
+                        .is_some()
+                        .then_some((booking, member))
+                });
+            if let Some((booking, member)) = paired {
+                let worker = (member.worker.0, member.worker.1);
+                match booking.in_flight.as_ref() {
+                    None => {
+                        let state = is_ahead.then(|| super::AheadState::new(Arc::clone(&member)));
+                        let guard = {
+                            let _tx = member.load.begin_in_flight_tx();
+                            let guard = make_guard();
+                            member.load.unsent_in_flight.fetch_sub(1, SeqCst);
+                            guard
+                        };
+                        booking.in_flight = Some(match &state {
+                            Some(state) => super::UnsentInFlight::Ahead(state.clone()),
+                            None => super::UnsentInFlight::Taken,
+                        });
+                        drop(kept);
+                        drop(_defer);
+                        let reopened = self.judge_in_flight(worker, Some(&member));
+                        return (guard, state, reopened);
+                    }
+                    Some(super::UnsentInFlight::Ahead(state)) => {
+                        let (guard, result_state, replace, took_unit) = {
+                            let _tx = member.load.begin_in_flight_tx();
+                            if is_ahead && state.join() {
+                                #[cfg(test)]
+                                super::run_the_ahead_join_step();
+                                (make_guard(), Some(state.clone()), false, false)
+                            } else {
+                                let guard = make_guard();
+                                let took_unit = state.finish_booking(false);
+                                if took_unit {
+                                    member.load.unsent_in_flight.fetch_sub(1, SeqCst);
+                                }
+                                let next =
+                                    is_ahead.then(|| super::AheadState::new(Arc::clone(&member)));
+                                (guard, next, true, took_unit)
+                            }
+                        };
+                        if replace {
+                            booking.in_flight = Some(match &result_state {
+                                Some(next) => super::UnsentInFlight::Ahead(next.clone()),
+                                None => super::UnsentInFlight::Taken,
+                            });
+                        }
+                        drop(kept);
+                        drop(_defer);
+                        let reopened = self.judge_in_flight(worker, took_unit.then_some(&member));
+                        return (guard, result_state, reopened);
+                    }
+                    Some(super::UnsentInFlight::Taken) => {}
+                }
+                drop(kept);
+            }
+        }
+        let guard = make_guard();
+        let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
+        (guard, None, reopened)
+    }
+
+    /// Judges each `sent.in_flight` member of `worker` but `but` by its live
+    /// count, where a guard raised it ([`Since::judged`]). Returns whether any
+    /// stale-cross revalidation cleared an overload mark and owed a wake.
+    fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {
+        let mut reopened = false;
+        if let Some(members) = self.senders.load().get(&worker) {
+            for since in &**members {
+                if since.load.live_worker.is_some()
+                    && !but.is_some_and(|but| Arc::ptr_eq(but, since))
+                {
+                    reopened |= since.judged();
+                }
+            }
+        }
+        reopened
+    }
+
+    /// Judges each `sent.in_flight` member of `worker` again by its live
+    /// count, where a guard of the worker dropped or an unsent unit left it
+    /// ([`Since::rejudged`]): a member that reopens owes its waiting tickets a
+    /// wake, which the caller hands on.
+    pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
+        if let Some(members) = self.senders.load().get(&worker) {
+            for since in &**members {
+                if since.load.live_worker.is_some() {
+                    since.rejudged();
+                }
+            }
+        }
+    }
+
+    /// The live `sent.in_flight` each member of `worker` reads now, read with
+    /// no lock held.
+    #[cfg(test)]
+    pub(crate) fn in_flight_of(&self, worker: (WorkerId, u16)) -> Vec<i64> {
+        self.senders
+            .load()
+            .get(&worker)
+            .map_or_else(Vec::new, |members| {
+                members
+                    .iter()
+                    .filter(|since| since.load.live_worker.is_some())
+                    .map(|since| since.load.in_flight())
+                    .collect()
+            })
     }
 
     /// The load limits of the admission named `name` for `model`, where the

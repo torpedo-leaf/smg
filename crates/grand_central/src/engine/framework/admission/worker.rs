@@ -3,7 +3,7 @@
 use std::{
     sync::{
         atomic::{
-            AtomicI64, AtomicU32, AtomicU64,
+            fence, AtomicI64, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc,
@@ -54,15 +54,16 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) {
+    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                self.restated(&mut kept, Update::Refresh, clock, now);
+                return self.restated(&mut kept, Update::Refresh, clock, now);
             }
         }
+        false
     }
 }
 
@@ -74,11 +75,11 @@ impl Held {
         age: u64,
         columns: &[SignalColumn],
         changed: bool,
-    ) -> u64 {
+    ) -> (u64, bool) {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return self.valid_through;
+            return (self.valid_through, false);
         }
-        self.restate(key, now, age);
+        let reopened = self.restate(key, now, age, true);
         let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
@@ -93,7 +94,7 @@ impl Held {
             .filter(|&end| end >= now)
             .min()
             .unwrap_or(u64::MAX);
-        self.valid_through
+        (self.valid_through, reopened)
     }
 }
 
@@ -174,10 +175,9 @@ impl Tally {
 
     #[inline(always)]
     pub(super) fn past(&self, near: &Self) -> bool {
-        let at = |count: &AtomicI64, most: &AtomicI64| count.load(SeqCst) >= most.load(SeqCst);
-        at(&self.requests, &near.requests)
-            || at(&self.tokens, &near.tokens)
-            || at(&self.left, &near.left)
+        self.requests.load(SeqCst) >= near.requests.load(SeqCst)
+            || self.tokens.load(SeqCst) >= near.tokens.load(SeqCst)
+            || self.left.load(SeqCst) >= near.left.load(SeqCst)
     }
 }
 
@@ -221,6 +221,19 @@ impl LoadLimits {
         } else {
             1.0
         }
+    }
+
+    /// Weight of the `reported` term inside [`Self::own_sides`]: `share` under
+    /// an explicit fractional share when local sends stand beside the report,
+    /// and `1.0` otherwise (whole share, auto-share, or no local sends).
+    pub(super) fn report_weight(&self, held: (f64, f64), added: f64) -> f64 {
+        if self.hold.share < 1.0 && (added != 0.0 || held.1 != 0.0) {
+            let share = f64::from_bits(self.share.load(Relaxed));
+            if share <= 1.0 {
+                return share;
+            }
+        }
+        1.0
     }
 
     #[inline(always)]
@@ -319,6 +332,9 @@ impl Since {
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
         self.load.on.add(part, left);
+        if self.load.live_worker.is_some() {
+            self.load.add_unsent(1);
+        }
         self.judged();
     }
 
@@ -354,24 +370,43 @@ impl Since {
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
     }
 
-    pub(super) fn unpicked(&self, part: Part, left: i64) {
+    pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
+        if release_in_flight && self.load.live_worker.is_some() {
+            self.load.add_unsent(-1);
+        }
         self.rejudged();
     }
 
     /// A pick adds before reading the thresholds. A restate publishes the complete
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
+    ///
+    /// On a live `sent.in_flight` member, newly published overload marks are
+    /// revalidated once against current live load so a concurrent guard release
+    /// that checked `over` before `fetch_or` cannot leave a stale overload bit.
+    /// Returns whether that revalidation cleared a stale mark (and owed a wake).
     #[inline(always)]
-    pub(super) fn judged(&self) {
-        if self.load.on.past(&self.load.near) {
-            self.crossed();
+    pub(super) fn judged(&self) -> bool {
+        if (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+            && self.crossed()
+            && self.load.live_worker.is_some()
+        {
+            return self.rejudged_inner(false);
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn judge_once(&self) {
+        if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
+            let _ = self.crossed();
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn crossed(&self) {
+    pub(super) fn crossed(&self) -> bool {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -384,7 +419,7 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let added = rule.added(self.load.on.read());
+            let added = rule.added_on(&self.load);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -392,15 +427,25 @@ impl Since {
             }
         }
         if self.load.over.load(SeqCst) & marks == marks {
-            return;
+            return false;
         }
         let was = self.load.over.fetch_or(marks, SeqCst);
+        if marks & !was == 0 {
+            return false;
+        }
         load_limits.moved(self.pool, was, was | marks);
         load_limits.close(self.pool);
+        // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
+        // `Acquire` read of `worker.load()` in `Since::judged`'s revalidation
+        // is totally ordered against a racing `try_decrement_load(SeqCst)` +
+        // `over.load(SeqCst)`.
+        fence(SeqCst);
+        true
     }
 
     /// Recheck after clearing a mark. A concurrent send may have observed the
-    /// old mark and skipped its own write.
+    /// old mark and skipped its own write. Answers whether this recheck
+    /// cleared an overload mark.
     ///
     /// A restate under way holds its sends in neither the tally nor what it
     /// states, so the recheck reads only a worker no restate is moving: it
@@ -408,7 +453,11 @@ impl Since {
     /// ([`Self::leave_to_restate`]).
     #[cold]
     #[inline(never)]
-    pub(super) fn rejudged(&self) {
+    pub(super) fn rejudged(&self) -> bool {
+        self.rejudged_inner(true)
+    }
+
+    fn rejudged_inner(&self, recross: bool) -> bool {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -416,7 +465,7 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
                 if self.leave_to_restate(turn) {
-                    return;
+                    return false;
                 }
                 was = self.load.over.load(SeqCst);
                 continue;
@@ -429,7 +478,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let added = rule.added(self.load.on.read());
+                let added = rule.added_on(&self.load);
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -452,21 +501,26 @@ impl Since {
             }
             if next == was {
                 // A smaller part can let a ticket fit without clearing a mark.
-                load_limits.resized(self.pool);
-                return;
+                if recross {
+                    load_limits.resized(self.pool);
+                }
+                return false;
             }
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    let cleared = was & !next != 0;
                     load_limits.moved(self.pool, was, next);
                     if next & !was != 0 {
                         load_limits.close(self.pool);
                     }
-                    if was & !next != 0 {
-                        self.judged();
+                    if cleared {
+                        if recross {
+                            self.judge_once();
+                        }
                         load_limits.latched();
                         load_limits.owe();
                     }
-                    return;
+                    return cleared;
                 }
                 Err(now) => was = now,
             }
@@ -482,26 +536,29 @@ impl Since {
         self.load.restating.load(SeqCst) == turn
     }
 
-    /// Keep marks set or cleared since this restate began, then check any mark we cleared.
-    pub(super) fn restated(&self, read: u64, is: u64) {
+    /// Keep marks set or cleared since this restate began, then check any mark
+    /// we cleared. Answers whether this restate cleared an overload or
+    /// not-ready mark.
+    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    let mut cleared = was & !next & !UNCOUNTED != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        if was & !next & !UNCOUNTED != 0 {
+                        if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
                         }
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        self.rejudged();
+                        cleared |= self.rejudged();
                     }
-                    return;
+                    return cleared;
                 }
                 Err(now) => was = now,
             }

@@ -161,8 +161,9 @@ impl Booking<'_> {
     #[inline(always)]
     fn end(self, own: Loaded<'_, '_>) {
         let turn = self.turn;
+        let reads_in_flight = self.load_limits.reads_in_flight();
         drop(self);
-        if turn {
+        if turn || reads_in_flight {
             own.wake_owed(own.document);
         }
     }
