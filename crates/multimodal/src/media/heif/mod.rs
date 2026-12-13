@@ -36,9 +36,9 @@ pub(super) use peak_memory::{
 /// Minimum length of an ISOBMFF `ftyp` box header (4-byte size + `ftyp` + major brand + version).
 const FTYP_HEADER_LEN: usize = 16;
 
-/// ISOBMFF `ftyp` major brands handled by this module (HEIF, HEIC, and AVIF).
+/// ISOBMFF `ftyp` brands (major or compatible) handled by this module (HEIF, HEIC, and AVIF).
 #[rustfmt::skip]
-const HEIF_MAJOR_BRANDS: &[[u8; 4]] = &[
+const HEIF_BRANDS: &[[u8; 4]] = &[
     // HEIF
     *b"mif1", *b"mif2", *b"mif3", *b"msf1", *b"jpgs", *b"j2ki",
     // HEIC
@@ -317,7 +317,7 @@ pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
     if bytes.len() < brand_offset + 8 {
         return false;
     }
-    let is_heif_brand = |candidate: &[u8; 4]| HEIF_MAJOR_BRANDS.contains(candidate);
+    let is_heif_brand = |candidate: &[u8; 4]| HEIF_BRANDS.contains(candidate);
     let major: [u8; 4] = [
         bytes[brand_offset],
         bytes[brand_offset + 1],
@@ -369,11 +369,11 @@ pub(super) fn decode_into_pool_with_limits(
     limits.check_dimensions(layout.width, layout.height)?;
     let estimate = opened.estimate_peak(bytes.len());
     let copy_bytes = u64::try_from(estimate.copy_phase_bytes).unwrap_or(u64::MAX);
-    // Verify the caller's budget can cover the copy phase (output plane + packed destination +
-    // cached `DataExtent` bytes) without subtracting it from `limits` while `LibHeif::decode`
-    // runs: the destination buffer is allocated only after `LibHeif::decode` frees its source and
-    // intermediate planes, so a caller passing `max_alloc = Some(header.peak_decode_bytes)` keeps
-    // the full native decode budget.
+    // Verify the caller's budget can cover the copy phase (output plane + pooled destination
+    // capacity + cached `DataExtent` bytes) without subtracting it from `limits` while
+    // `LibHeif::decode` runs: the destination buffer is allocated only after `LibHeif::decode`
+    // frees its source and intermediate planes, so a caller passing
+    // `max_alloc = Some(header.peak_decode_bytes)` keeps the full native decode budget.
     limits.clone().reserve(copy_bytes)?;
     opened.apply_decode_budget(&limits, estimate)?;
 

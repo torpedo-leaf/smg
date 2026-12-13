@@ -234,9 +234,9 @@ fn assert_client_image_error(err: MediaConnectorError, context: &str) {
     );
 }
 
-fn decode_inline(bytes: &'static [u8]) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+fn decode_inline(bytes: impl Into<Bytes>) -> Result<Arc<ImageFrame>, MediaConnectorError> {
     MediaConnector::decode_image(
-        Bytes::from_static(bytes),
+        bytes.into(),
         ImageDetail::Auto,
         None,
         TransparencyPolicy::KeepAlpha,
@@ -842,32 +842,31 @@ fn heif_peak_estimate_bounds_pooled_destination_capacity() {
             luma_bpp: 1,
             chroma_bpp: 1,
         },
-        color_type: image::ColorType::La8,
+        color_type: image::ColorType::Rgba8,
         has_alpha: true,
         alpha: None,
         coded_item_bytes: 0,
     };
 
-    // 8192x4160 La8 is 65 MiB packed, so the pool hands out its 128 MiB class.
-    let (w, h) = (8192u32, 4160u32);
-    let plane = heif::libheif_plane_alloc_bytes(w, h, 2);
-    let packed = w as usize * h as usize * 2;
+    // 8192x2080 Rgba8 is 65 MiB packed, so the pool hands out its 128 MiB class.
+    let (w, h) = (8192u32, 2080u32);
+    let plane = heif::libheif_plane_alloc_bytes(w, h, 4);
+    let packed = w as usize * h as usize * 4;
     let class = buffer_pool::allocation_capacity(packed);
     assert!(class > packed);
-    assert_eq!(
-        heif::estimate_peak_decode_bytes_for_layout(layout((w, h))).copy_phase_bytes,
-        plane + class
-    );
+    let estimate = heif::estimate_peak_decode_bytes_for_layout(layout((w, h)));
+    assert_eq!(estimate.copy_phase_bytes, plane + class);
+    assert_eq!(estimate.peak_bytes(), plane + class);
 
-    // Above the top class a waiting buffer of up to `BOUND` can be reused.
-    let (w, h) = (8192u32, 8320u32);
-    let plane = heif::libheif_plane_alloc_bytes(w, h, 2);
-    let packed = w as usize * h as usize * 2;
+    // Above the top class a waiting buffer of up to `BOUND` (256 MiB) can be reused.
+    let (w, h) = (8192u32, 4160u32);
+    let plane = heif::libheif_plane_alloc_bytes(w, h, 4);
+    let packed = w as usize * h as usize * 4;
     assert!(packed > buffer_pool::LARGEST);
-    assert_eq!(
-        heif::estimate_peak_decode_bytes_for_layout(layout((w, h))).copy_phase_bytes,
-        plane + packed.max(buffer_pool::BOUND)
-    );
+    let expected = plane + packed.max(buffer_pool::BOUND);
+    let estimate = heif::estimate_peak_decode_bytes_for_layout(layout((w, h)));
+    assert_eq!(estimate.copy_phase_bytes, expected);
+    assert_eq!(estimate.peak_bytes(), expected);
 }
 
 #[cfg(feature = "heif")]
@@ -1098,14 +1097,8 @@ fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
         !heif::is_heif_container(&extended_avif[..20]),
         "truncated extended-size ftyp without minor version must return false"
     );
-    let ext_frame = MediaConnector::decode_image(
-        Bytes::from(extended_avif),
-        ImageDetail::Auto,
-        None,
-        TransparencyPolicy::KeepAlpha,
-        ImageSource::InlineBytes,
-    )
-    .expect("extended-size ftyp header inspection must succeed");
+    let ext_frame =
+        decode_inline(extended_avif).expect("extended-size ftyp header inspection must succeed");
     assert_eq!(ext_frame.size(), ImageSize::new(8, 8));
     if has_av1 {
         let img = ext_frame
@@ -1134,14 +1127,8 @@ fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
         .copy_from_slice(&shifted_offset);
     assert!(ico_prefix_avif.starts_with(&[0x00, 0x00, 0x01, 0x00]));
     assert!(heif::is_heif_container(&ico_prefix_avif));
-    let ico_prefix_frame = MediaConnector::decode_image(
-        Bytes::from(ico_prefix_avif),
-        ImageDetail::Auto,
-        None,
-        TransparencyPolicy::KeepAlpha,
-        ImageSource::InlineBytes,
-    )
-    .expect("256-byte ftyp AVIF header must succeed");
+    let ico_prefix_frame =
+        decode_inline(ico_prefix_avif).expect("256-byte ftyp AVIF header must succeed");
     assert_eq!(ico_prefix_frame.size(), ImageSize::new(8, 8));
     if has_av1 {
         let img = ico_prefix_frame
@@ -1154,14 +1141,8 @@ fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
     let mut isom_major_avif = SAMPLE_AVIF.to_vec();
     isom_major_avif[8..12].copy_from_slice(b"isom");
     assert!(heif::is_heif_container(&isom_major_avif));
-    let isom_frame = MediaConnector::decode_image(
-        Bytes::from(isom_major_avif),
-        ImageDetail::Auto,
-        None,
-        TransparencyPolicy::KeepAlpha,
-        ImageSource::InlineBytes,
-    )
-    .expect("isom-major AVIF with avif compatible brand header must succeed");
+    let isom_frame = decode_inline(isom_major_avif)
+        .expect("isom-major AVIF with avif compatible brand header must succeed");
     assert_eq!(isom_frame.size(), ImageSize::new(8, 8));
     if has_av1 {
         let img = isom_frame

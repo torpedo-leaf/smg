@@ -138,8 +138,9 @@ falls back to its default.
 
 The gateway is such a host: its `--log-mm-timing` flag wins over `SMG_LOG_MM_TIMING`, and
 the media pipeline it runs worker-side preprocesses inline unless `SMG_MM_THREADS` is set.
-The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
-`SMG_REQUIRE_VIDEO_TOOLS`, see Testing), and so has the concurrency bench (see Benchmarks).
+The test run has three settings of its own (`SMG_REQUIRE_TURBOJPEG`,
+`SMG_REQUIRE_VIDEO_TOOLS`, and `SMG_REQUIRE_HEIF_CODECS`, see Testing), and so has the
+concurrency bench (see Benchmarks).
 
 ## Cargo features
 
@@ -174,10 +175,10 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
 ## Testing
 
 `cargo test -p llm-multimodal` runs the unit tests and the suites under `tests/` (fetch,
-preprocess, video). A test that needs libjpeg-turbo or the video tools skips, and says
-so, where the host lacks them; `SMG_REQUIRE_TURBOJPEG` and `SMG_REQUIRE_VIDEO_TOOLS` turn
-those skips into failures, as CI sets them. The scripts under `scripts/` regenerate the
-golden fixtures from the reference processors.
+preprocess, video). A test that needs libjpeg-turbo, the video tools, or HEIF codecs skips
+or falls back to error-path checks where the host lacks them; `SMG_REQUIRE_TURBOJPEG`,
+`SMG_REQUIRE_VIDEO_TOOLS`, and `SMG_REQUIRE_HEIF_CODECS` require them, as CI sets them.
+The scripts under `scripts/` regenerate the golden fixtures from the reference processors.
 
 ## Benchmarks
 

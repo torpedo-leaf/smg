@@ -378,8 +378,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # clippy over every target with every feature, after rustfmt; the one
-          # leg that needs the OpenCV libraries (the opencv-video feature).
+          # clippy over every target with every feature, after rustfmt; this job
+          # installs OpenCV (`opencv-video`) and `cmake` (needed by `heif`).
           - leg: all-features
             opencv: true
             fmt: true

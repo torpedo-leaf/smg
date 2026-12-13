@@ -60,8 +60,9 @@ pub(in super::super) struct HeifPeakEstimate {
     /// Peak live `libheif`-tracked bytes inside `LibHeif::decode` (`pixel_decode_bytes` plus
     /// `coded_item_bytes`).
     pub(super) native_decode_bytes: usize,
-    /// Peak live bytes during the pooled row copy (`libheif` output plane + packed destination +
-    /// `coded_item_bytes`, since `HeifContext` stays alive until `img` is dropped).
+    /// Peak live bytes during the pooled row copy: `libheif` output plane + pooled destination
+    /// capacity (`pooled_destination_charge`) + `coded_item_bytes`, since `HeifContext` stays
+    /// alive until `img` is dropped.
     pub(in super::super) copy_phase_bytes: usize,
 }
 
