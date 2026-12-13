@@ -557,52 +557,105 @@ struct PolledChannelState {
     /// Latest complete verified rank-ID set observed from a poll, ordered by
     /// `started_at`.
     authoritative_ranks: Option<(Instant, Vec<i32>)>,
-    /// Set when a newer poll changes managed width and invalidates
-    /// `authoritative_ranks`, requiring every retained row to have been
-    /// observed under the new width until a complete verified poll restores
-    /// `authoritative_ranks`.
+    /// Rank IDs seen in a newer contradicting partial poll at the current
+    /// width that must be present before certifying without `authoritative_ranks`.
+    required_ranks: Vec<i32>,
+    /// Start instant of the latest zero-rank retraction poll so older answers
+    /// cannot restore stale width or rank IDs.
+    retracted_at: Option<Instant>,
+    /// Set when a newer poll changes managed width or contradicts cached IDs,
+    /// requiring every retained row to match the new width until a complete
+    /// verified poll restores `authoritative_ranks`.
     require_row_width_match: bool,
 }
 
 impl PolledChannelState {
     fn accepts(load: &WorkerLoadResponse) -> bool {
+        Self::accepts_width(load) || Self::is_retraction(load)
+    }
+
+    fn accepts_width(load: &WorkerLoadResponse) -> bool {
         !load.dp_rank_count_unverified && load.dp_rank_count > 0 && load.ranks_are_dp_ranks()
     }
 
+    fn is_retraction(load: &WorkerLoadResponse) -> bool {
+        load.dp_rank_count <= 0 && load.loads.is_empty() && load.ranks_are_dp_ranks()
+    }
+
     fn observe(&mut self, load: &WorkerLoadResponse, started_at: Instant, read_at: Instant) {
-        if !Self::accepts(load) {
+        if self.retracted_at.is_some_and(|at| started_at < at) {
             return;
         }
-        if let Ok(count) = usize::try_from(load.dp_rank_count) {
+        if Self::is_retraction(load) {
             if self
                 .polled_width
                 .is_none_or(|(_, prev_start, _)| started_at >= prev_start)
             {
-                self.polled_width = Some((count, started_at, read_at.max(started_at)));
-                if self
-                    .authoritative_ranks
-                    .as_ref()
-                    .is_some_and(|(_, ids)| ids.len() != count)
-                {
-                    self.authoritative_ranks = None;
-                    self.require_row_width_match = true;
+                self.retracted_at = Some(
+                    self.retracted_at
+                        .map_or(started_at, |prev| prev.max(started_at)),
+                );
+                self.polled_width = None;
+                self.authoritative_ranks = None;
+                self.required_ranks.clear();
+                self.require_row_width_match = false;
+            }
+            return;
+        }
+        let Ok(count) = usize::try_from(load.dp_rank_count) else {
+            return;
+        };
+        if !Self::accepts_width(load)
+            || self
+                .polled_width
+                .is_some_and(|(_, prev_start, _)| started_at < prev_start)
+        {
+            return;
+        }
+        let width_changed = self
+            .polled_width
+            .is_some_and(|(prev_count, _, _)| prev_count != count);
+        self.polled_width = Some((count, started_at, read_at.max(started_at)));
+        if width_changed {
+            self.required_ranks.clear();
+            self.require_row_width_match = true;
+        }
+        let contradicts_ids = self.authoritative_ranks.as_ref().is_some_and(|(_, ids)| {
+            ids.len() != count || load.loads.iter().any(|row| !ids.contains(&row.dp_rank))
+        });
+        if contradicts_ids {
+            self.authoritative_ranks = None;
+            self.require_row_width_match = true;
+        }
+        if load.verified_dp_rank_count().is_some() {
+            match &mut self.authoritative_ranks {
+                Some((prev, ids)) if started_at >= *prev => {
+                    *prev = started_at;
+                    ids.clear();
+                    ids.extend(load.loads.iter().map(|r| r.dp_rank));
+                    ids.sort_unstable();
+                    self.required_ranks.clear();
+                    self.require_row_width_match = false;
+                }
+                None => {
+                    let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
+                    ids.sort_unstable();
+                    self.authoritative_ranks = Some((started_at, ids));
+                    self.required_ranks.clear();
+                    self.require_row_width_match = false;
+                }
+                Some(_) => {}
+            }
+        } else if self.authoritative_ranks.is_none() {
+            let prev_len = self.required_ranks.len();
+            for row in &load.loads {
+                if !self.required_ranks.contains(&row.dp_rank) {
+                    self.required_ranks.push(row.dp_rank);
                 }
             }
-        }
-        let not_older_than_width = self
-            .polled_width
-            .is_none_or(|(_, prev_start, _)| started_at >= prev_start);
-        if load.verified_dp_rank_count().is_some()
-            && not_older_than_width
-            && self
-                .authoritative_ranks
-                .as_ref()
-                .is_none_or(|(prev, _)| started_at >= *prev)
-        {
-            let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
-            ids.sort_unstable();
-            self.authoritative_ranks = Some((started_at, ids));
-            self.require_row_width_match = false;
+            if self.required_ranks.len() > count {
+                self.required_ranks.drain(..prev_len);
+            }
         }
     }
 }
@@ -745,18 +798,29 @@ impl PushedFile {
         let rows = self.report.loads.len();
         let (managed_width, auth_ids) = self.resolved_width_and_ids();
         let width_matches = managed_width.is_some_and(|count| rows == count);
-        let ids_match = auth_ids.is_none_or(|ids| {
-            rows == ids.len()
-                && self
-                    .report
-                    .loads
-                    .iter()
-                    .zip(ids)
-                    .all(|(row, &id)| row.dp_rank == id)
-        });
+        let poll_owns_width = self
+            .polled
+            .polled_width
+            .is_some_and(|(w, _, _)| managed_width == Some(w));
+        let ids_match = match auth_ids {
+            Some(ids) => {
+                rows == ids.len()
+                    && self
+                        .report
+                        .loads
+                        .iter()
+                        .zip(ids)
+                        .all(|(row, &id)| row.dp_rank == id)
+            }
+            None if poll_owns_width => self
+                .polled
+                .required_ranks
+                .iter()
+                .all(|id| self.report.loads.iter().any(|row| row.dp_rank == *id)),
+            None => true,
+        };
         let all_reported = self.samples.iter().all(|sample| !sample.unreported);
         let row_widths_match = self.pusher.dp_rank().is_some()
-            || auth_ids.is_some()
             || managed_width.is_some_and(|count| {
                 self.samples.iter().all(|sample| {
                     if self.polled.require_row_width_match {
@@ -1693,23 +1757,29 @@ impl<G: Generation> WorkerMonitor<G> {
             );
             if file.is_none()
                 && worker.dp_rank().is_none()
-                && self.load_state.is_current_incarnation(worker)
+                && *worker.connection_mode() == ConnectionMode::Grpc
                 && PolledChannelState::accepts(load)
+                && self.load_state.is_current_incarnation(worker)
             {
+                let url = worker.url();
                 let mut observations = self.polled_observations.lock();
-                let entry = observations
-                    .entry(worker.url().to_string())
-                    .or_insert_with(|| PolledObservation {
-                        worker: Arc::clone(worker),
-                        polled: PolledChannelState::default(),
-                    });
-                if !Arc::ptr_eq(&entry.worker, worker) {
-                    *entry = PolledObservation {
-                        worker: Arc::clone(worker),
-                        polled: PolledChannelState::default(),
-                    };
+                if let Some(entry) = observations.get_mut(url) {
+                    if !Arc::ptr_eq(&entry.worker, worker) {
+                        entry.worker = Arc::clone(worker);
+                        entry.polled = PolledChannelState::default();
+                    }
+                    entry.polled.observe(load, polled_at, read_at);
+                } else {
+                    let mut polled = PolledChannelState::default();
+                    polled.observe(load, polled_at, read_at);
+                    observations.insert(
+                        url.to_string(),
+                        PolledObservation {
+                            worker: Arc::clone(worker),
+                            polled,
+                        },
+                    );
                 }
-                entry.polled.observe(load, polled_at, read_at);
             }
             if load.loads.is_empty() {
                 continue;
