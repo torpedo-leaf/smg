@@ -1216,8 +1216,17 @@ impl MediaConnector {
         // The header is enough to plan the request by; the pixels are decoded
         // when preprocessing first asks for them, which a pixel-cache hit
         // never does.
-        let (size, orientation) =
-            read_image_header(&bytes, max_long_side_pixel, transparency, reserve)?;
+        let retained_input_charged = match &source {
+            ImageSource::Url { .. } | ImageSource::DataUrl => true,
+            ImageSource::InlineBytes | ImageSource::File { .. } => false,
+        };
+        let (size, orientation) = read_image_header_with_source(
+            &bytes,
+            max_long_side_pixel,
+            transparency,
+            reserve,
+            retained_input_charged,
+        )?;
 
         Ok(Arc::new(
             ImageFrame::encoded(bytes, detail, source, hash, size, max_long_side_pixel)
@@ -7473,12 +7482,38 @@ pub(crate) fn decode_image_bytes(
     decode_frame_bytes(bytes, max_long_side_pixel, transparency, None)
 }
 
+/// Capacity retained by a HEIF pooled allocation (`heif::pooled_destination_charge`) when
+/// `heif` is enabled, or `len` otherwise.
+fn heif_pooled_capacity(len: usize) -> usize {
+    #[cfg(feature = "heif")]
+    {
+        heif::pooled_destination_charge(len)
+    }
+    #[cfg(not(feature = "heif"))]
+    {
+        len
+    }
+}
+
 /// Read the header once to plan the oriented size, cap and working pixels.
+#[cfg(test)]
 fn read_image_header(
     bytes: &[u8],
     max_long_side_pixel: Option<u32>,
     transparency: TransparencyPolicy,
     reserve: Option<&ByteReservation<'_>>,
+) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
+    read_image_header_with_source(bytes, max_long_side_pixel, transparency, reserve, true)
+}
+
+/// Read the header once to plan the oriented size, cap and working pixels, tracking whether
+/// container fetch already charged the caller's budget for the retained `ImageFrame` bytes.
+fn read_image_header_with_source(
+    bytes: &[u8],
+    max_long_side_pixel: Option<u32>,
+    transparency: TransparencyPolicy,
+    reserve: Option<&ByteReservation<'_>>,
+    retained_input_charged: bool,
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
@@ -7564,6 +7599,11 @@ fn read_image_header(
                         .saturating_add(scratch)
                 })
         });
+        let retained_source_bytes = if heif_peak_decode_bytes.is_some() {
+            heif_pooled_capacity(source_bytes)
+        } else {
+            source_bytes
+        };
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
         } else {
@@ -7577,7 +7617,14 @@ fn read_image_header(
             // Other alpha layouts first expand to RGBA8 before compositing.
             pixel_bytes(width, height, 7)
         } else {
-            pixel_bytes(width, height, 3)
+            let output_bytes = pixel_bytes(width, height, 3);
+            if heif_peak_decode_bytes.is_some()
+                && transparency == TransparencyPolicy::CompositeOverWhite
+            {
+                heif_pooled_capacity(output_bytes)
+            } else {
+                output_bytes
+            }
         };
         let narrow_bytes = if color.bytes_per_pixel() > color.channel_count() {
             pixel_bytes(width, height, usize::from(color.channel_count()))
@@ -7590,12 +7637,20 @@ fn read_image_header(
             (stored_width, stored_height),
             decode_frame,
         );
-        let post_decode_bytes =
-            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
+        let post_decode_bytes = retained_source_bytes
+            .saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
         let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
             decode_peak.max(post_decode_bytes)
         });
-        let remaining_bytes = peak_bytes.saturating_sub(pre_reserved_bytes);
+        // When the fetch path (`fetch_file` / `InlineBytes`) did not charge the retained
+        // `ImageFrame` container buffer, keep the pre-open reservation for that retained buffer
+        // separate instead of subtracting it from `peak_bytes` (whose `coded_item_bytes` covers
+        // `libheif`'s separate `DataExtent` allocation while both buffers coexist).
+        let remaining_bytes = if retained_input_charged || heif_peak_decode_bytes.is_none() {
+            peak_bytes.saturating_sub(pre_reserved_bytes)
+        } else {
+            peak_bytes
+        };
         if remaining_bytes > 0 {
             reserve_input_bytes(reserve, remaining_bytes)?;
         }

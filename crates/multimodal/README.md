@@ -175,9 +175,11 @@ concurrency bench (see Benchmarks).
 ## Testing
 
 `cargo test -p llm-multimodal` runs the unit tests and the suites under `tests/` (fetch,
-preprocess, video). A test that needs libjpeg-turbo, the video tools, or HEIF codecs skips
-or falls back to error-path checks where the host lacks them; `SMG_REQUIRE_TURBOJPEG`,
-`SMG_REQUIRE_VIDEO_TOOLS`, and `SMG_REQUIRE_HEIF_CODECS` require them, as CI sets them.
+preprocess, video); the HEIF tests run only with `--features heif`
+(`cargo test -p llm-multimodal --lib --features heif -- media::tests::heif`). A test that
+needs libjpeg-turbo, the video tools, or HEIF codecs skips or falls back to error-path
+checks where the host lacks them; `SMG_REQUIRE_TURBOJPEG`, `SMG_REQUIRE_VIDEO_TOOLS`, and
+`SMG_REQUIRE_HEIF_CODECS` require them, as CI sets them.
 The scripts under `scripts/` regenerate the golden fixtures from the reference processors.
 
 ## Benchmarks

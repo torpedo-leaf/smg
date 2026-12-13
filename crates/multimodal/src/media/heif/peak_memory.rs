@@ -6,8 +6,16 @@
 //! color conversion. This module computes a tight upper bound across all four decode phases so
 //! `media`'s request budget and `libheif`'s `SecurityLimits` enforce the same cap.
 
+use std::collections::{HashMap, HashSet};
+
 use image::ColorType;
-use libheif_rs::{AuxiliaryImagesFilter, Chroma, ColorSpace, ImageHandle};
+use libheif_rs::{AuxiliaryImagesFilter, Chroma, ColorSpace, HeifContext, ImageHandle};
+
+/// Tile-decoding thread cap configured on `HeifContext` and assumed by grid peak modeling.
+pub(super) const MAX_GRID_DECODING_THREADS: usize = 4;
+
+/// Maximum nesting depth when resolving derived `dimg` item chains (`grid`/`iovl`/`iden`).
+const MAX_DERIVED_DEPTH: usize = 16;
 
 /// Geometry and sample layout of a single HEIF image item (primary or auxiliary alpha).
 #[derive(Clone, Copy)]
@@ -56,7 +64,7 @@ pub(in super::super) struct HeifPeakLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct HeifPeakEstimate {
     /// Peak live pixel-plane bytes inside `LibHeif::decode` (excluding `DataExtent` buffers).
-    pub(super) pixel_decode_bytes: usize,
+    pub(in super::super) pixel_decode_bytes: usize,
     /// Peak live `libheif`-tracked bytes inside `LibHeif::decode` (`pixel_decode_bytes` plus
     /// `coded_item_bytes`).
     pub(super) native_decode_bytes: usize,
@@ -64,6 +72,9 @@ pub(in super::super) struct HeifPeakEstimate {
     /// capacity (`pooled_destination_charge`) + `coded_item_bytes`, since `HeifContext` stays
     /// alive until `img` is dropped.
     pub(in super::super) copy_phase_bytes: usize,
+    /// Minimum `SecurityLimits::max_image_size_pixels` cap needed for `LibHeif::decode` to admit
+    /// every distinct tile/item while staying bounded by `pixel_decode_bytes`.
+    pub(in super::super) max_image_size_pixels: u64,
 }
 
 impl HeifPeakEstimate {
@@ -375,13 +386,14 @@ pub(in super::super) fn estimate_peak_decode_bytes_for_layout(
         pixel_decode_bytes,
         native_decode_bytes,
         copy_phase_bytes,
+        max_image_size_pixels: u64::try_from(pixel_decode_bytes).unwrap_or(u64::MAX),
     }
 }
 
 /// Bytes the pooled destination can hold while the row copy runs: the pool rounds a take up to
 /// its size class, and above the top class it may hand out the waiting buffer (up to `BOUND`),
 /// whose capacity `take_over` has already subtracted from the pool's idle accounting.
-fn pooled_destination_charge(len: usize) -> usize {
+pub(in super::super) fn pooled_destination_charge(len: usize) -> usize {
     if len > crate::buffer_pool::LARGEST {
         len.max(crate::buffer_pool::BOUND)
     } else {
@@ -432,26 +444,415 @@ fn find_alpha_handle(image_handle: &ImageHandle) -> Option<ImageHandle> {
         .rfind(|h| !non_alpha_ids.contains(&h.item_id()))
 }
 
+/// Coded (or transformed) pixel count of a single item layout.
+fn layout_coded_pixels(layout: HeifItemLayout) -> u64 {
+    let coded = u64::from(layout.coded_dims.0).saturating_mul(u64::from(layout.coded_dims.1));
+    let out = u64::from(layout.out_dims.0).saturating_mul(u64::from(layout.out_dims.1));
+    coded.max(out)
+}
+
+/// Decodes the next ISOBMFF box header from `input`, returning `(box_type, payload, rest)`.
+fn next_isobmff_box(input: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
+    if input.len() < 8 {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+    let box_type = [input[4], input[5], input[6], input[7]];
+    let (header_len, total_len) = match raw_size {
+        0 => (8usize, input.len()),
+        1 => {
+            if input.len() < 16 {
+                return None;
+            }
+            let large_size = u64::from_be_bytes([
+                input[8], input[9], input[10], input[11], input[12], input[13], input[14],
+                input[15],
+            ]);
+            let total = usize::try_from(large_size).ok()?;
+            (16usize, total)
+        }
+        size => (8usize, size as usize),
+    };
+    if total_len < header_len || total_len > input.len() {
+        return None;
+    }
+    Some((box_type, &input[header_len..total_len], &input[total_len..]))
+}
+
+fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_item_id(bytes: &[u8], offset: usize, id_size: usize) -> Option<u32> {
+    match id_size {
+        2 => read_be_u16(bytes, offset).map(u32::from),
+        4 => read_be_u32(bytes, offset),
+        _ => None,
+    }
+}
+
+/// Derived-image metadata (`item_types` from `iinf` and `dimg` edges from `iref`).
+struct DerivedItemMeta {
+    item_types: HashMap<u32, [u8; 4]>,
+    dimg_refs: HashMap<u32, Vec<u32>>,
+}
+
+/// Scans top-level ISOBMFF `meta` -> (`iinf`, `iref`) for derived image item graphs.
+fn parse_derived_item_meta(bytes: &[u8]) -> Option<DerivedItemMeta> {
+    let mut cursor = bytes;
+    let mut meta_children = None;
+    while let Some((box_type, payload, rest)) = next_isobmff_box(cursor) {
+        if box_type == *b"meta" {
+            // `meta` is a `FullBox` (version 0 + 3-byte flags).
+            if payload.len() >= 4 && payload[0] == 0 {
+                meta_children = Some(&payload[4..]);
+            }
+            break;
+        }
+        cursor = rest;
+    }
+    let mut meta_cursor = meta_children?;
+    let mut item_types = HashMap::new();
+    let mut dimg_refs: HashMap<u32, Vec<u32>> = HashMap::new();
+
+    while let Some((box_type, payload, rest)) = next_isobmff_box(meta_cursor) {
+        if box_type == *b"iinf" && payload.len() >= 6 {
+            let version = payload[0];
+            let (count, mut entries) = if version == 0 {
+                (usize::from(read_be_u16(payload, 4)?), &payload[6..])
+            } else if let Some(c) = read_be_u32(payload, 4) {
+                (c as usize, &payload[8..])
+            } else {
+                (0, &[][..])
+            };
+            for _ in 0..count.min(entries.len()) {
+                let Some((entry_type, entry_payload, next_entries)) = next_isobmff_box(entries)
+                else {
+                    break;
+                };
+                if entry_type == *b"infe" && entry_payload.len() >= 12 {
+                    let infe_version = entry_payload[0];
+                    if infe_version == 2 && entry_payload.len() >= 12 {
+                        if let Some(id) = read_be_u16(entry_payload, 4) {
+                            let item_type = [
+                                entry_payload[8],
+                                entry_payload[9],
+                                entry_payload[10],
+                                entry_payload[11],
+                            ];
+                            item_types.insert(u32::from(id), item_type);
+                        }
+                    } else if infe_version >= 3 && entry_payload.len() >= 14 {
+                        if let Some(id) = read_be_u32(entry_payload, 4) {
+                            let item_type = [
+                                entry_payload[10],
+                                entry_payload[11],
+                                entry_payload[12],
+                                entry_payload[13],
+                            ];
+                            item_types.insert(id, item_type);
+                        }
+                    }
+                }
+                entries = next_entries;
+            }
+        } else if box_type == *b"iref" && payload.len() >= 4 {
+            let id_size = match payload[0] {
+                0 => 2usize,
+                1 => 4usize,
+                _ => return None,
+            };
+            let mut ref_cursor = &payload[4..];
+            while let Some((ref_type, ref_payload, next_refs)) = next_isobmff_box(ref_cursor) {
+                if ref_type == *b"dimg" {
+                    if let (Some(from_id), Some(ref_count)) = (
+                        read_item_id(ref_payload, 0, id_size),
+                        read_be_u16(ref_payload, id_size),
+                    ) {
+                        let ref_count = usize::from(ref_count);
+                        let list_offset = id_size + 2;
+                        let required = ref_count
+                            .checked_mul(id_size)
+                            .and_then(|n| list_offset.checked_add(n));
+                        if required.is_some_and(|len| ref_payload.len() >= len) {
+                            let entry = dimg_refs.entry(from_id).or_default();
+                            for idx in 0..ref_count {
+                                if let Some(to_id) =
+                                    read_item_id(ref_payload, list_offset + idx * id_size, id_size)
+                                {
+                                    entry.push(to_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                ref_cursor = next_refs;
+            }
+        }
+        meta_cursor = rest;
+    }
+
+    (!dimg_refs.is_empty()).then_some(DerivedItemMeta {
+        item_types,
+        dimg_refs,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TileFormatSummary {
+    color_space: ColorSpace,
+    luma_bpp: usize,
+    chroma_bpp: usize,
+    has_alpha: bool,
+    alpha_bpp: usize,
+    embedded_alpha: bool,
+}
+
+impl TileFormatSummary {
+    fn grid_canvas_bytes(self, width: u32, height: u32) -> usize {
+        let canvas_layout = HeifItemLayout {
+            coded_dims: (width, height),
+            out_dims: (width, height),
+            color_space: self.color_space,
+            luma_bpp: self.luma_bpp,
+            chroma_bpp: self.chroma_bpp,
+        };
+        let mut bytes = item_transform_peak(canvas_layout, self.embedded_alpha).coded_bytes;
+        if self.has_alpha && !self.embedded_alpha {
+            bytes = bytes.saturating_add(libheif_plane_alloc_bytes(
+                width,
+                height,
+                self.alpha_bpp.max(1),
+            ));
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChildDecodeSummary {
+    decode_peak: usize,
+    format: TileFormatSummary,
+}
+
+struct DerivedResolver<'a> {
+    context: &'a HeifContext<'a>,
+    meta: &'a DerivedItemMeta,
+    visiting: HashSet<u32>,
+    seen_pixel_ids: HashSet<u32>,
+    distinct_pixels: u64,
+    cache: HashMap<u32, Option<ChildDecodeSummary>>,
+}
+
+impl<'a> DerivedResolver<'a> {
+    fn new(
+        context: &'a HeifContext<'a>,
+        meta: &'a DerivedItemMeta,
+        seed_ids: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        let seeds: HashSet<u32> = seed_ids.into_iter().collect();
+        Self {
+            context,
+            meta,
+            visiting: seeds.clone(),
+            seen_pixel_ids: seeds,
+            distinct_pixels: 0,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn summarize_child(
+        &mut self,
+        child_id: u32,
+        fallback_cs: ColorSpace,
+        depth: usize,
+    ) -> Option<ChildDecodeSummary> {
+        if let Some(&cached) = self.cache.get(&child_id) {
+            return cached;
+        }
+        if depth >= MAX_DERIVED_DEPTH || !self.visiting.insert(child_id) {
+            return None;
+        }
+        let Ok(handle) = self.context.image_handle(child_id) else {
+            self.visiting.remove(&child_id);
+            self.cache.insert(child_id, None);
+            return None;
+        };
+        let cs = handle
+            .preferred_decoding_colorspace()
+            .unwrap_or(fallback_cs);
+        let layout = item_layout_from_handle(&handle, cs);
+        let has_alpha = handle.has_alpha_channel();
+        let alpha_handle = find_alpha_handle(&handle);
+        let alpha = alpha_handle.as_ref().map(|ah| {
+            let alpha_cs = ah
+                .preferred_decoding_colorspace()
+                .unwrap_or(ColorSpace::Undefined);
+            item_layout_from_handle(ah, alpha_cs)
+        });
+        let embedded_alpha = has_alpha && alpha.is_none();
+        let primary_peak = item_transform_peak(layout, embedded_alpha);
+        let (alpha_peak, alpha_bpp) = alpha_phase_peak(
+            HeifPeakLayout {
+                primary: layout,
+                color_type: ColorType::Rgb8,
+                has_alpha,
+                alpha,
+                coded_item_bytes: 0,
+            },
+            primary_peak,
+        );
+        if self.seen_pixel_ids.insert(child_id) {
+            let child_pixels =
+                layout_coded_pixels(layout).saturating_add(alpha.map_or(0, layout_coded_pixels));
+            self.distinct_pixels = self.distinct_pixels.saturating_add(child_pixels);
+        }
+        let sub_peak = self.estimate_item(child_id, layout, cs, depth + 1);
+        let alpha_sub_peak = alpha_handle
+            .zip(alpha)
+            .and_then(|(ah, ah_layout)| {
+                let ah_id = ah.item_id();
+                self.visiting.insert(ah_id).then(|| {
+                    let peak =
+                        self.estimate_item(ah_id, ah_layout, ah_layout.color_space, depth + 1);
+                    self.visiting.remove(&ah_id);
+                    peak
+                })
+            })
+            .flatten();
+        self.visiting.remove(&child_id);
+
+        let decode_peak = primary_peak
+            .peak_bytes
+            .max(alpha_peak)
+            .max(sub_peak.unwrap_or(0))
+            .max(alpha_sub_peak.unwrap_or(0));
+        let summary = ChildDecodeSummary {
+            decode_peak,
+            format: TileFormatSummary {
+                color_space: cs,
+                luma_bpp: layout.luma_bpp,
+                chroma_bpp: layout.chroma_bpp,
+                has_alpha,
+                alpha_bpp,
+                embedded_alpha,
+            },
+        };
+        self.cache.insert(child_id, Some(summary));
+        Some(summary)
+    }
+
+    fn estimate_item(
+        &mut self,
+        item_id: u32,
+        parent_layout: HeifItemLayout,
+        fallback_cs: ColorSpace,
+        depth: usize,
+    ) -> Option<usize> {
+        let child_ids = self.meta.dimg_refs.get(&item_id)?;
+        let mut child_peaks = Vec::with_capacity(child_ids.len());
+        let mut first_format = None;
+
+        for &child_id in child_ids {
+            if let Some(summary) = self.summarize_child(child_id, fallback_cs, depth) {
+                child_peaks.push(summary.decode_peak);
+                if first_format.is_none() {
+                    first_format = Some(summary.format);
+                }
+            }
+        }
+        if child_peaks.is_empty() {
+            return None;
+        }
+
+        let (gw, gh) = parent_layout.coded_dims;
+        let item_type = self.meta.item_types.get(&item_id).copied();
+        let (canvas_bytes, concurrency) = match item_type {
+            Some([b'i', b'o', b'v', b'l']) => {
+                let sample_bpp = first_format.map_or(1, |f| f.luma_bpp.max(f.chroma_bpp));
+                let canvas = rgb_or_interleaved_bytes(gw, gh, 3, sample_bpp);
+                (canvas, 1usize)
+            }
+            Some([b'i', b'd', b'e', b'n']) => (0usize, 1usize),
+            _ => {
+                // `ImageItem_Grid::decode_full_grid_image` keeps the full grid canvas `inout_image`
+                // allocated alongside up to `MAX_GRID_DECODING_THREADS` parallel tile decodes.
+                let canvas = first_format.map_or(0, |f| f.grid_canvas_bytes(gw, gh));
+                (canvas, child_peaks.len().min(MAX_GRID_DECODING_THREADS))
+            }
+        };
+        child_peaks.sort_unstable_by(|a, b| b.cmp(a));
+        let concurrent_children = child_peaks
+            .iter()
+            .take(concurrency)
+            .copied()
+            .fold(0usize, usize::saturating_add);
+        Some(canvas_bytes.saturating_add(concurrent_children))
+    }
+}
+
 /// Estimates peak live memory during `decode_into_pool` from an `ImageHandle` and container
-/// length.
+/// bytes (accounting for derived `grid`/`iovl`/`iden` tile geometry when present).
 pub(super) fn estimate_peak_decode_bytes(
+    context: &HeifContext<'_>,
     image_handle: &ImageHandle,
+    bytes: &[u8],
     color_space: ColorSpace,
     color_type: ColorType,
     coded_item_bytes: usize,
 ) -> HeifPeakEstimate {
     let has_alpha = image_handle.has_alpha_channel();
-    let alpha = find_alpha_handle(image_handle).map(|handle| {
+    let alpha_handle = find_alpha_handle(image_handle);
+    let alpha = alpha_handle.as_ref().map(|handle| {
         let alpha_cs = handle
             .preferred_decoding_colorspace()
             .unwrap_or(ColorSpace::Undefined);
-        item_layout_from_handle(&handle, alpha_cs)
+        item_layout_from_handle(handle, alpha_cs)
     });
-    estimate_peak_decode_bytes_for_layout(HeifPeakLayout {
-        primary: item_layout_from_handle(image_handle, color_space),
+    let primary = item_layout_from_handle(image_handle, color_space);
+    let mut estimate = estimate_peak_decode_bytes_for_layout(HeifPeakLayout {
+        primary,
         color_type,
         has_alpha,
         alpha,
         coded_item_bytes,
-    })
+    });
+
+    let primary_id = image_handle.item_id();
+    let alpha_id = alpha_handle.as_ref().map(ImageHandle::item_id);
+    if let Some(meta) = parse_derived_item_meta(bytes) {
+        let has_primary_derived = meta.dimg_refs.contains_key(&primary_id);
+        let has_alpha_derived = alpha_id.is_some_and(|id| meta.dimg_refs.contains_key(&id));
+        if has_primary_derived || has_alpha_derived {
+            let mut resolver = DerivedResolver::new(
+                context,
+                &meta,
+                [Some(primary_id), alpha_id].into_iter().flatten(),
+            );
+            let primary_derived = resolver.estimate_item(primary_id, primary, color_space, 0);
+            let alpha_derived = alpha_handle.zip(alpha).and_then(|(ah, ah_layout)| {
+                resolver.estimate_item(ah.item_id(), ah_layout, ah_layout.color_space, 0)
+            });
+            let derived_peak = primary_derived.unwrap_or(0).max(alpha_derived.unwrap_or(0));
+            if primary_derived.is_some() || alpha_derived.is_some() {
+                let primary_pixels = layout_coded_pixels(primary)
+                    .saturating_add(alpha.map_or(0, layout_coded_pixels));
+                let pixel_decode_bytes = estimate.pixel_decode_bytes.max(derived_peak);
+                let total_distinct_pixels = primary_pixels.saturating_add(resolver.distinct_pixels);
+                estimate.pixel_decode_bytes = pixel_decode_bytes;
+                estimate.native_decode_bytes = pixel_decode_bytes.saturating_add(coded_item_bytes);
+                estimate.max_image_size_pixels = u64::try_from(pixel_decode_bytes)
+                    .unwrap_or(u64::MAX)
+                    .max(total_distinct_pixels);
+            }
+        }
+    }
+
+    estimate
 }

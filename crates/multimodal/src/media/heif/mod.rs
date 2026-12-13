@@ -26,7 +26,12 @@ use libheif_rs::{
     ColorSpace, DecodingOptions, HeifContext, HeifError, HeifErrorCode, HeifErrorSubCode, Image,
     ImageHandle, LibHeif, Plane, Planes, RgbChroma, SecurityLimits, StreamReader,
 };
-use peak_memory::{estimate_peak_decode_bytes, HeifPeakEstimate};
+pub(super) use peak_memory::pooled_destination_charge;
+#[cfg(test)]
+pub(super) use peak_memory::HeifPeakEstimate;
+#[cfg(not(test))]
+use peak_memory::HeifPeakEstimate;
+use peak_memory::{estimate_peak_decode_bytes, MAX_GRID_DECODING_THREADS};
 #[cfg(test)]
 pub(super) use peak_memory::{
     estimate_peak_decode_bytes_for_layout, libheif_plane_alloc_bytes, HeifItemLayout,
@@ -215,6 +220,7 @@ impl<'a> OpenedHeif<'a> {
     /// Parses `bytes` under `limits` and resolves the primary image handle and 8-bit format.
     fn open(bytes: &'a [u8], limits: &Limits) -> ImageResult<Self> {
         let mut context = HeifContext::new().map_err(heif_error)?;
+        context.set_max_decoding_threads(MAX_GRID_DECODING_THREADS as u32);
         apply_security_limits(&mut context, limits, None)?;
         let total_size = u64::try_from(bytes.len()).map_err(decoding_error)?;
         context
@@ -235,12 +241,14 @@ impl<'a> OpenedHeif<'a> {
         OutputLayout::new(self.handle.width(), self.handle.height(), self.format)
     }
 
-    fn estimate_peak(&self, coded_item_bytes: usize) -> HeifPeakEstimate {
+    fn estimate_peak(&self, bytes: &[u8]) -> HeifPeakEstimate {
         estimate_peak_decode_bytes(
+            &self.context,
             &self.handle,
+            bytes,
             self.color_space,
             self.format.color_type(),
-            coded_item_bytes,
+            bytes.len(),
         )
     }
 
@@ -254,8 +262,7 @@ impl<'a> OpenedHeif<'a> {
             limits,
             Some(DecodeBudgetCap {
                 max_total_memory: u64::try_from(estimate.native_decode_bytes).unwrap_or(u64::MAX),
-                max_image_size_pixels: u64::try_from(estimate.pixel_decode_bytes)
-                    .unwrap_or(u64::MAX),
+                max_image_size_pixels: estimate.max_image_size_pixels,
             }),
         )
     }
@@ -267,9 +274,11 @@ impl<'a> OpenedHeif<'a> {
         limits: &mut Limits,
         copy_bytes: u64,
         layout: OutputLayout,
+        on_native_decode: impl FnOnce(),
     ) -> ImageResult<Vec<u8>> {
         // Decode before taking the pooled destination buffer so source planes and
         // color-conversion intermediates are freed before the destination is allocated.
+        on_native_decode();
         let img = decode_heif_image(&self.handle, self.format)?;
         limits.reserve(copy_bytes)?;
         let mut pixels = super::buffer_pool::take(layout.expected_bytes);
@@ -342,12 +351,19 @@ pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
 pub(super) fn read_header_info(bytes: &[u8]) -> ImageResult<HeifHeaderInfo> {
     let opened = OpenedHeif::open(bytes, &Limits::default())?;
     let layout = opened.output_layout()?;
-    let peak_decode_bytes = opened.estimate_peak(bytes.len()).peak_bytes();
+    let peak_decode_bytes = opened.estimate_peak(bytes).peak_bytes();
     Ok(HeifHeaderInfo {
         dimensions: (layout.width, layout.height),
         color_type: layout.format.color_type(),
         peak_decode_bytes,
     })
+}
+
+/// Returns the full `HeifPeakEstimate` for `bytes` under `Limits::default`.
+#[cfg(test)]
+pub(super) fn test_peak_estimate(bytes: &[u8]) -> ImageResult<HeifPeakEstimate> {
+    let opened = OpenedHeif::open(bytes, &Limits::default())?;
+    Ok(opened.estimate_peak(bytes))
 }
 
 /// Decodes a HEIF, HEIC, or AVIF container into a pooled buffer under `Limits::default`,
@@ -360,14 +376,31 @@ pub(super) fn decode_into_pool(bytes: &[u8]) -> ImageResult<DynamicImage> {
 /// allocating the pooled destination only after `libheif` frees its source/intermediate planes.
 pub(super) fn decode_into_pool_with_limits(
     bytes: &[u8],
+    limits: Limits,
+) -> ImageResult<DynamicImage> {
+    decode_into_pool_core(bytes, limits, || {})
+}
+
+#[cfg(test)]
+pub(super) fn decode_into_pool_with_limits_and_probe<F: FnOnce()>(
+    bytes: &[u8],
+    limits: Limits,
+    on_native_decode: F,
+) -> ImageResult<DynamicImage> {
+    decode_into_pool_core(bytes, limits, on_native_decode)
+}
+
+fn decode_into_pool_core<F: FnOnce()>(
+    bytes: &[u8],
     mut limits: Limits,
+    on_native_decode: F,
 ) -> ImageResult<DynamicImage> {
     limits.check_support(&LimitSupport::default())?;
     let mut opened = OpenedHeif::open(bytes, &limits)?;
     let layout = opened.output_layout()?;
 
     limits.check_dimensions(layout.width, layout.height)?;
-    let estimate = opened.estimate_peak(bytes.len());
+    let estimate = opened.estimate_peak(bytes);
     let copy_bytes = u64::try_from(estimate.copy_phase_bytes).unwrap_or(u64::MAX);
     // Verify the caller's budget can cover the copy phase (output plane + pooled destination
     // capacity + cached `DataExtent` bytes) without subtracting it from `limits` while
@@ -377,7 +410,8 @@ pub(super) fn decode_into_pool_with_limits(
     limits.clone().reserve(copy_bytes)?;
     opened.apply_decode_budget(&limits, estimate)?;
 
-    let pixels = opened.decode_into_pooled_pixels(&mut limits, copy_bytes, layout)?;
+    let pixels =
+        opened.decode_into_pooled_pixels(&mut limits, copy_bytes, layout, on_native_decode)?;
     drop(opened);
 
     layout

@@ -575,6 +575,8 @@ fn heif_feature_enforces_output_dimension_limits() {
 #[cfg(feature = "heif")]
 #[test]
 fn heif_feature_enforces_memory_limits_across_copy_and_native_phases() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use image::error::LimitErrorKind;
 
     let (has_hevc, has_av1) = available_codecs();
@@ -584,28 +586,50 @@ fn heif_feature_enforces_memory_limits_across_copy_and_native_phases() {
         ("avif", SAMPLE_AVIF, has_av1),
     ] {
         // 1-byte cap fails before decoding.
+        let native_called = AtomicBool::new(false);
         let mut tiny_limits = image::Limits::default();
         tiny_limits.max_alloc = Some(1);
-        let err = heif::decode_into_pool_with_limits(bytes, tiny_limits)
-            .expect_err("1-byte allocation cap must reject decode");
+        let err = heif::decode_into_pool_with_limits_and_probe(bytes, tiny_limits, || {
+            native_called.store(true, Ordering::SeqCst);
+        })
+        .expect_err("1-byte allocation cap must reject decode");
+        assert!(
+            !native_called.load(Ordering::SeqCst),
+            "{label} 1-byte cap must reject before native decode"
+        );
         assert_too_large_memory_limit(err, &format!("{label} 1-byte cap"));
 
         // 8_000 B clears open-time checks (including `SAMPLE_HEIC`'s 4_096-pixel `ispe` and all
         // container boxes) while staying below the copy-phase requirement (12_967 B HEIC /
         // 12_812 B AVIF), exercising the copy-phase preflight before libheif pixel decoding.
+        let native_called = AtomicBool::new(false);
         let mut copy_budget_limits = image::Limits::default();
         copy_budget_limits.max_alloc = Some(8_000);
-        let err = heif::decode_into_pool_with_limits(bytes, copy_budget_limits)
-            .expect_err("budget below copy phase must reject decode");
+        let err = heif::decode_into_pool_with_limits_and_probe(bytes, copy_budget_limits, || {
+            native_called.store(true, Ordering::SeqCst);
+        })
+        .expect_err("budget below copy phase must reject decode");
+        assert!(
+            !native_called.load(Ordering::SeqCst),
+            "{label} copy-phase preflight must reject before calling native decode"
+        );
         assert_too_large_memory_limit(err, &format!("{label} copy-phase budget"));
 
         if has_codec {
             // 13_000 B clears the copy-phase check and enters libheif, where live decoded planes
             // (12_333 B) + output RGB8 plane (12_303 B) exceed `max_total_memory`.
+            let native_called = AtomicBool::new(false);
             let mut native_cap_limits = image::Limits::default();
             native_cap_limits.max_alloc = Some(13_000);
-            let err = heif::decode_into_pool_with_limits(bytes, native_cap_limits)
+            let err =
+                heif::decode_into_pool_with_limits_and_probe(bytes, native_cap_limits, || {
+                    native_called.store(true, Ordering::SeqCst);
+                })
                 .expect_err("budget below live libheif planes must fail native max_total_memory");
+            assert!(
+                native_called.load(Ordering::SeqCst),
+                "{label} 13_000 B budget must pass copy preflight and reach native decode"
+            );
             assert_limit_kind(
                 &err,
                 LimitErrorKind::InsufficientMemory,
@@ -615,10 +639,18 @@ fn heif_feature_enforces_memory_limits_across_copy_and_native_phases() {
             // Passing the exact header peak estimate succeeds without double-charging output bytes.
             let info = heif::read_header_info(bytes)
                 .unwrap_or_else(|e| panic!("{label} read_header_info failed: {e}"));
+            let native_called = AtomicBool::new(false);
             let mut exact_peak_limits = image::Limits::default();
             exact_peak_limits.max_alloc = Some(info.peak_decode_bytes as u64);
-            let decoded = heif::decode_into_pool_with_limits(bytes, exact_peak_limits)
+            let decoded =
+                heif::decode_into_pool_with_limits_and_probe(bytes, exact_peak_limits, || {
+                    native_called.store(true, Ordering::SeqCst);
+                })
                 .unwrap_or_else(|e| panic!("{label} exact header peak must decode: {e}"));
+            assert!(
+                native_called.load(Ordering::SeqCst),
+                "{label} exact header peak must run native decode"
+            );
             assert_eq!((decoded.width(), decoded.height()), (8, 8));
         }
     }
@@ -1193,6 +1225,311 @@ fn heif_feature_rejects_corrupt_and_truncated_containers_without_panicking() {
             .image()
             .expect_err("truncated coded payload must fail pixel decoding");
         assert_client_image_error(err, label);
+    }
+}
+
+/// Valid 1024x1026 8-bit AVIF with auxiliary alpha item (`Rgba8` under `KeepAlpha`).
+#[cfg(feature = "heif")]
+const SAMPLE_AVIF_1024X1026_RGBA: &[u8] = &[
+    0x00, 0x00, 0x00, 0x1C, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+    0x61, 0x76, 0x69, 0x66, 0x6D, 0x69, 0x66, 0x31, 0x6D, 0x69, 0x61, 0x66, 0x00, 0x00, 0x01, 0x98,
+    0x6D, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x68, 0x64, 0x6C, 0x72,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x70, 0x69, 0x74,
+    0x6D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x34, 0x69, 0x6C, 0x6F, 0x63, 0x00,
+    0x00, 0x00, 0x00, 0x44, 0x40, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0xBC, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0xF4, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x00, 0x00, 0x00, 0x38, 0x69,
+    0x69, 0x6E, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6E, 0x66,
+    0x65, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00, 0x00, 0x00,
+    0x00, 0x15, 0x69, 0x6E, 0x66, 0x65, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x61, 0x76,
+    0x30, 0x31, 0x00, 0x00, 0x00, 0x00, 0xD7, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0xB1, 0x69,
+    0x70, 0x63, 0x6F, 0x00, 0x00, 0x00, 0x13, 0x63, 0x6F, 0x6C, 0x72, 0x6E, 0x63, 0x6C, 0x78, 0x00,
+    0x01, 0x00, 0x0D, 0x00, 0x06, 0x80, 0x00, 0x00, 0x00, 0x0C, 0x61, 0x76, 0x31, 0x43, 0x81, 0x05,
+    0x1C, 0x00, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x0E, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x38, 0x61, 0x75, 0x78, 0x43, 0x00, 0x00, 0x00, 0x00,
+    0x75, 0x72, 0x6E, 0x3A, 0x6D, 0x70, 0x65, 0x67, 0x3A, 0x6D, 0x70, 0x65, 0x67, 0x42, 0x3A, 0x63,
+    0x69, 0x63, 0x70, 0x3A, 0x73, 0x79, 0x73, 0x74, 0x65, 0x6D, 0x73, 0x3A, 0x61, 0x75, 0x78, 0x69,
+    0x6C, 0x69, 0x61, 0x72, 0x79, 0x3A, 0x61, 0x6C, 0x70, 0x68, 0x61, 0x00, 0x00, 0x00, 0x00, 0x0C,
+    0x61, 0x76, 0x31, 0x43, 0x81, 0x05, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x10,
+    0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08, 0x08, 0x00, 0x00, 0x00, 0x1E,
+    0x69, 0x70, 0x6D, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x04, 0x01,
+    0x86, 0x07, 0x08, 0x00, 0x02, 0x04, 0x82, 0x03, 0x04, 0x85, 0x00, 0x00, 0x00, 0x1A, 0x69, 0x72,
+    0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x61, 0x75, 0x78, 0x6C, 0x00, 0x02,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x8C, 0x6D, 0x64, 0x61, 0x74, 0x12, 0x00, 0x0A, 0x07,
+    0x19, 0x66, 0xBF, 0xF8, 0x03, 0xC2, 0xA0, 0x32, 0x2B, 0x12, 0x00, 0x0A, 0x28, 0x40, 0xF5, 0xC7,
+    0x21, 0x51, 0x11, 0xB3, 0xC1, 0xF8, 0xE5, 0xD3, 0xBA, 0xF9, 0x21, 0xCF, 0x3C, 0x23, 0x8A, 0x6A,
+    0x86, 0x1A, 0x58, 0xA9, 0xBD, 0xC3, 0x99, 0x6D, 0xB3, 0xE8, 0x2A, 0x2A, 0x2A, 0xC3, 0x69, 0x89,
+    0x77, 0xCC, 0x2C, 0x9E, 0x12, 0x00, 0x0A, 0x0A, 0x19, 0x66, 0xBF, 0xF8, 0x03, 0xC1, 0x01, 0x0D,
+    0x06, 0x84, 0x32, 0x3C, 0x12, 0x00, 0x02, 0x8A, 0x28, 0xA1, 0x00, 0xF5, 0x0E, 0xB4, 0x1B, 0x1B,
+    0xBA, 0x89, 0x61, 0x45, 0x0B, 0x67, 0x8D, 0xA5, 0x56, 0x24, 0x35, 0x87, 0xC3, 0xBE, 0x19, 0xE4,
+    0x07, 0x92, 0xC7, 0x47, 0xD8, 0xAC, 0x46, 0xD8, 0x4B, 0x17, 0x9A, 0xD9, 0x2E, 0xD6, 0x93, 0x05,
+    0x2B, 0xAD, 0x65, 0xE2, 0xFC, 0xF1, 0xB5, 0x69, 0x76, 0x6E, 0x4F, 0xAE, 0xBC, 0xDE, 0xDD, 0xA0,
+];
+
+/// Valid 64x64 1x1 `grid` AVIF backed by a hidden 512x512 AV1 tile.
+#[cfg(feature = "heif")]
+const SAMPLE_AVIF_GRID_64X64_512X512_TILE: &[u8] = &[
+    0x00, 0x00, 0x00, 0x1C, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+    0x61, 0x76, 0x69, 0x66, 0x6D, 0x69, 0x66, 0x31, 0x6D, 0x69, 0x61, 0x66, 0x00, 0x00, 0x01, 0x51,
+    0x6D, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x68, 0x64, 0x6C, 0x72,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x70, 0x69, 0x74,
+    0x6D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x30, 0x69, 0x6C, 0x6F, 0x63, 0x01,
+    0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x01, 0x75, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x38, 0x69, 0x69, 0x6E, 0x66, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6E, 0x66, 0x65, 0x02, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x67, 0x72, 0x69, 0x64, 0x00, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6E,
+    0x66, 0x65, 0x02, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00, 0x00,
+    0x00, 0x00, 0x1A, 0x69, 0x72, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x64,
+    0x69, 0x6D, 0x67, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x84, 0x69, 0x70, 0x72,
+    0x70, 0x00, 0x00, 0x00, 0x5F, 0x69, 0x70, 0x63, 0x6F, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70,
+    0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x13, 0x63, 0x6F, 0x6C, 0x72, 0x6E, 0x63, 0x6C, 0x78, 0x00, 0x01, 0x00, 0x0D, 0x00, 0x06, 0x80,
+    0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08, 0x08,
+    0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x61, 0x76, 0x31, 0x43, 0x81, 0x01, 0x0C, 0x00,
+    0x00, 0x00, 0x00, 0x1D, 0x69, 0x70, 0x6D, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x01, 0x03, 0x81, 0x02, 0x83, 0x00, 0x02, 0x04, 0x84, 0x85, 0x02, 0x83, 0x00, 0x00, 0x00,
+    0x10, 0x69, 0x64, 0x61, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x44, 0x6D, 0x64, 0x61, 0x74, 0x12, 0x00, 0x0A, 0x0A, 0x18, 0x62, 0x3F, 0xFF, 0xFE, 0x08, 0x08,
+    0x68, 0x34, 0x20, 0x32, 0x2C, 0x12, 0x00, 0x02, 0x8A, 0x28, 0xA1, 0x00, 0xF5, 0x0E, 0xB4, 0x1B,
+    0x1B, 0xBA, 0x89, 0x61, 0x45, 0x0B, 0x67, 0x8D, 0xA5, 0x56, 0x24, 0x35, 0x87, 0xC3, 0xBE, 0x19,
+    0xE4, 0x08, 0x47, 0x18, 0x2D, 0x19, 0x77, 0xEF, 0xE2, 0x4C, 0x69, 0x4D, 0xC6, 0x16, 0x4A, 0x30,
+    0x27,
+];
+
+#[cfg(feature = "heif")]
+#[test]
+fn heif_resize_charges_retained_pooled_source_capacity() {
+    let (_, has_av1) = available_codecs();
+    let charged = record_header_reservation(
+        SAMPLE_AVIF_1024X1026_RGBA,
+        Some(1008),
+        "1024x1026 rgba keep-alpha resize",
+    );
+    let source_packed = 1024 * 1026 * 4;
+    let source_pooled = buffer_pool::allocation_capacity(source_packed);
+    assert_eq!(source_pooled, 8 * 1024 * 1024);
+    let (rw, rh) = capped_dimensions(1024, 1026, 1008).expect("long side exceeds 1008");
+    let resize_work = rw as usize * rh as usize * 4 + 1024 * rh as usize * 16;
+    assert_eq!(
+        charged,
+        source_pooled + resize_work,
+        "HEIF resize admission must charge 8 MiB retained pool capacity plus resize intermediates"
+    );
+
+    if has_av1 {
+        let frame = MediaConnector::decode_image(
+            Bytes::from_static(SAMPLE_AVIF_1024X1026_RGBA),
+            ImageDetail::Auto,
+            Some(1008),
+            TransparencyPolicy::KeepAlpha,
+            ImageSource::InlineBytes,
+        )
+        .expect("1024x1026 RGBA AVIF header must succeed");
+        let img = frame
+            .image()
+            .expect("1024x1026 RGBA AVIF resize must decode");
+        assert_eq!((img.width(), img.height()), (rw, rh));
+    }
+
+    // `CompositeOverWhite` holds the retained 8 MiB `Rgba8` pooled buffer alongside a 4 MiB
+    // pooled `Rgb8` composite output (`composite_over_white` -> `buffer_pool::take`).
+    let info = heif::read_header_info(SAMPLE_AVIF_1024X1026_RGBA).expect("1024x1026 header");
+    let composite_charged = AtomicUsize::new(0);
+    let record_composite = |additional: usize| {
+        composite_charged.fetch_add(additional, Ordering::Relaxed);
+        Ok(())
+    };
+    read_image_header(
+        SAMPLE_AVIF_1024X1026_RGBA,
+        None,
+        TransparencyPolicy::CompositeOverWhite,
+        Some(&record_composite),
+    )
+    .expect("1024x1026 CompositeOverWhite header admission must succeed");
+    let output_pooled = buffer_pool::allocation_capacity(1024 * 1026 * 3);
+    assert_eq!(output_pooled, 4 * 1024 * 1024);
+    assert_eq!(
+        composite_charged.load(Ordering::Relaxed),
+        (source_pooled + output_pooled).max(info.peak_decode_bytes),
+        "CompositeOverWhite must charge both retained 8 MiB source and 4 MiB output pool classes"
+    );
+}
+
+#[cfg(feature = "heif")]
+#[tokio::test]
+async fn heif_fetch_file_charges_retained_input_separately_from_peak() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let padded = build_padded_avif();
+    let info = heif::read_header_info(&padded).expect("padded AVIF header");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("padded.avif");
+    std::fs::write(&path, &padded).expect("write padded avif");
+
+    let file_charges = Arc::new(Mutex::new(Vec::new()));
+    let file_recorded = Arc::clone(&file_charges);
+    let file_connector =
+        super::connector_with_local_root(Some(dir.path())).with_byte_reservation(move |bytes| {
+            file_recorded.lock().unwrap().push(bytes);
+            Ok(())
+        });
+    let file_frame = file_connector
+        .fetch_image(MediaSource::File(path.clone()), ImageFetchConfig::default())
+        .await
+        .expect("local padded AVIF fetch must succeed");
+    assert_eq!(file_frame.size(), ImageSize::new(8, 8));
+    let file_total: usize = file_charges.lock().unwrap().iter().sum();
+    assert_eq!(
+        file_total,
+        padded.len() + info.peak_decode_bytes,
+        "fetch_file must cover both retained ImageFrame bytes and libheif DataExtent peak"
+    );
+
+    let peak_only_used = AtomicUsize::new(0);
+    let peak_only_connector = super::connector_with_local_root(Some(dir.path()))
+        .with_byte_reservation(move |additional| {
+            let total = peak_only_used.fetch_add(additional, Ordering::Relaxed) + additional;
+            if total <= info.peak_decode_bytes {
+                Ok(())
+            } else {
+                Err("request budget exhausted".to_string())
+            }
+        });
+    let file_err = peak_only_connector
+        .fetch_image(MediaSource::File(path), ImageFetchConfig::default())
+        .await
+        .expect_err("peak-only budget without retained file input must reject fetch_file");
+    assert!(
+        matches!(file_err, MediaConnectorError::InputBudgetExhausted(_)),
+        "expected InputBudgetExhausted, got {file_err:?}"
+    );
+
+    let b64 = STANDARD.encode(&padded);
+    let data_charges = Arc::new(Mutex::new(Vec::new()));
+    let data_recorded = Arc::clone(&data_charges);
+    let data_connector =
+        super::connector_with_local_root(None).with_byte_reservation(move |bytes| {
+            data_recorded.lock().unwrap().push(bytes);
+            Ok(())
+        });
+    let data_frame = data_connector
+        .fetch_image(
+            MediaSource::DataUrl(format!("data:image/avif;base64,{b64}").into()),
+            ImageFetchConfig::default(),
+        )
+        .await
+        .expect("base64 padded AVIF fetch must succeed");
+    assert_eq!(data_frame.size(), ImageSize::new(8, 8));
+    assert_eq!(
+        *data_charges.lock().unwrap(),
+        [
+            b64.len().div_ceil(4) * 3,
+            padded.len(),
+            info.peak_decode_bytes - padded.len(),
+        ],
+        "base64 fetch must charge container decode + libheif peak without double charging"
+    );
+}
+
+#[cfg(feature = "heif")]
+#[test]
+fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
+    let (_, has_av1) = available_codecs();
+    let info =
+        heif::read_header_info(SAMPLE_AVIF_GRID_64X64_512X512_TILE).expect("grid AVIF header");
+    assert_eq!(info.dimensions, (64, 64));
+    assert!(
+        info.peak_decode_bytes >= 512 * 512,
+        "grid peak ({}) must account for 512x512 coded tile pixels",
+        info.peak_decode_bytes
+    );
+    let charged = record_header_reservation(
+        SAMPLE_AVIF_GRID_64X64_512X512_TILE,
+        None,
+        "64x64 grid backed by 512x512 tile",
+    );
+    assert_eq!(charged, info.peak_decode_bytes);
+
+    if has_av1 {
+        let decoded = heif::decode_into_pool(SAMPLE_AVIF_GRID_64X64_512X512_TILE)
+            .expect("valid 64x64 grid with 512x512 tile must decode under default limits");
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
+
+        let mut exact_limits = image::Limits::default();
+        exact_limits.max_alloc = Some(info.peak_decode_bytes as u64);
+        let decoded_exact =
+            heif::decode_into_pool_with_limits(SAMPLE_AVIF_GRID_64X64_512X512_TILE, exact_limits)
+                .expect("valid 64x64 grid must decode at exact header peak budget");
+        assert_eq!((decoded_exact.width(), decoded_exact.height()), (64, 64));
+
+        let mut tight_limits = image::Limits::default();
+        tight_limits.max_alloc = Some(150_000);
+        let err =
+            heif::decode_into_pool_with_limits(SAMPLE_AVIF_GRID_64X64_512X512_TILE, tight_limits)
+                .expect_err("budget below 512x512 tile must reject grid decode");
+        assert_too_large_memory_limit(err, "grid tile budget");
+    }
+
+    // Repeating the same 512x512 tile ID across an 8x8 grid (64 entries in `iref dimg`) must
+    // count that tile ID's 262_144 pixels only once in `max_image_size_pixels`, matching
+    // `DecodePixelBudget`, rather than inflating the cap to 64 * 262_144 = 16_777_216.
+    let mut repeated_grid = SAMPLE_AVIF_GRID_64X64_512X512_TILE.to_vec();
+    let extra_refs = 63usize;
+    let delta = u32::try_from(extra_refs * 2).expect("delta fits u32");
+    let box_tag = |buf: &[u8], tag: &[u8; 4]| {
+        buf.windows(4)
+            .position(|w| w == tag)
+            .unwrap_or_else(|| panic!("missing tag {tag:?}"))
+    };
+    let add_be_u32 = |buf: &mut [u8], offset: usize, inc: u32| {
+        let val = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) + inc;
+        buf[offset..offset + 4].copy_from_slice(&val.to_be_bytes());
+    };
+    let meta_size = box_tag(&repeated_grid, b"meta") - 4;
+    let iloc_item2_offset = box_tag(&repeated_grid, b"iloc") + 36;
+    let iref_size = box_tag(&repeated_grid, b"iref") - 4;
+    let dimg_tag = box_tag(&repeated_grid, b"dimg");
+    let idat_tag = box_tag(&repeated_grid, b"idat");
+
+    add_be_u32(&mut repeated_grid, meta_size, delta);
+    add_be_u32(&mut repeated_grid, iloc_item2_offset, delta);
+    add_be_u32(&mut repeated_grid, iref_size, delta);
+    add_be_u32(&mut repeated_grid, dimg_tag - 4, delta);
+    repeated_grid[dimg_tag + 6..dimg_tag + 8].copy_from_slice(&64u16.to_be_bytes());
+    repeated_grid[idat_tag + 6] = 7;
+    repeated_grid[idat_tag + 7] = 7;
+    let extra_bytes: Vec<u8> = std::iter::repeat_n(2u16.to_be_bytes(), extra_refs)
+        .flatten()
+        .collect();
+    repeated_grid.splice(dimg_tag + 10..dimg_tag + 10, extra_bytes);
+
+    let repeated_est =
+        heif::test_peak_estimate(&repeated_grid).expect("repeated-tile grid header must parse");
+    assert!(
+        repeated_est.max_image_size_pixels < 64 * 512 * 512,
+        "repeated tile IDs must be deduplicated in max_image_size_pixels ({})",
+        repeated_est.max_image_size_pixels
+    );
+    assert_eq!(
+        repeated_est.max_image_size_pixels,
+        u64::try_from(repeated_est.pixel_decode_bytes).unwrap(),
+    );
+    if has_av1 {
+        let decoded = heif::decode_into_pool(&repeated_grid)
+            .expect("8x8 repeated-tile grid must decode within budget");
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
     }
 }
 
