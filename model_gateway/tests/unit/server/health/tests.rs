@@ -315,7 +315,7 @@ fn pd_role_thresholds_take_precedence_over_igw_shortcut() {
     assert!(state.readiness().workers_ready);
 }
 
-/// EPD still needs an encode worker as well as both PD roles.
+/// EPD still enforces configured PD role thresholds over the IGW shortcut.
 #[test]
 fn epd_role_thresholds_take_precedence_over_igw_shortcut() {
     let state = probe_state();
@@ -713,22 +713,23 @@ fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
     ] {
         let mut cap = test_capability(role, 1);
         cap.kv_backend = kv.into();
-        registry
-            .register(Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .model(ModelCard::new(PREPARED_MODEL))
-                    .worker_type(role)
-                    .runtime_type(RuntimeType::Sglang)
-                    .connection_mode(ConnectionMode::Grpc)
-                    .status(WorkerStatus::Ready)
-                    .health_config(HealthCheckConfig {
-                        disable_health_check: true,
-                        ..Default::default()
-                    })
-                    .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
-                    .build(),
-            ))
-            .unwrap();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap());
+        let builder = if role == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        registry.register(Arc::new(builder.build())).unwrap();
     }
     registry
 }
@@ -742,10 +743,2450 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
     state.recompute(&registry, &tokenizers, &router_config);
     let snapshot = state.readiness();
     assert!(!snapshot.workers_ready);
+    assert_eq!(snapshot.degraded_mode, None);
     assert_eq!(
         snapshot.models[0].reason,
         Some("no_compatible_epd_pipeline")
     );
+}
+
+/// EPD stays ready (`200 OK`) in degraded `text_only` mode when prefill and
+/// decode satisfy configured thresholds without a healthy encode worker,
+/// recovers to non-degraded readiness when an encode worker becomes ready,
+/// and drops to `503` (clearing `degraded_mode`) if prefill/decode readiness
+/// is subsequently lost.
+#[tokio::test]
+async fn epd_readiness_degrades_to_text_only_without_healthy_encode_and_recovers() {
+    let state = probe_state();
+    let registry = WorkerRegistry::new();
+    let router_config = config(RoutingMode::EncodePrefillDecode {
+        encode_urls: vec![],
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        encode_policy: None,
+        prefill_policy: None,
+        decode_policy: None,
+    });
+
+    for (url, role) in [
+        ("http://p1:8080", WorkerType::Prefill),
+        ("http://d1:8080", WorkerType::Decode),
+    ] {
+        registry
+            .register(worker(
+                url,
+                "vision-model",
+                role,
+                ConnectionMode::Http,
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+    }
+
+    // 0 encode workers registered + healthy P/D -> 200 OK degraded text_only.
+    recompute(&state, &registry, &router_config);
+    let snapshot = state.readiness();
+    assert!(snapshot.workers_ready);
+    assert_eq!(snapshot.degraded_mode, Some(DEGRADED_MODE_TEXT_ONLY));
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.extensions().get::<ProbeResponse>().is_some());
+    let body = json_of(response).await;
+    assert_eq!(body["status"], "ready");
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["roles"]["encode"]["healthy"], 0);
+    assert_eq!(body["roles"]["encode"]["ready"], false);
+    assert_eq!(body["roles"]["prefill"]["ready"], true);
+    assert_eq!(body["roles"]["decode"]["ready"], true);
+
+    // Healthy encode worker registered -> recovers to non-degraded 200 OK.
+    let encode = worker(
+        "http://e1:8080",
+        "vision-model",
+        WorkerType::Encode,
+        ConnectionMode::Http,
+        WorkerStatus::Ready,
+    );
+    registry.register(Arc::clone(&encode)).unwrap();
+    recompute(&state, &registry, &router_config);
+    assert_eq!(state.readiness().degraded_mode, None);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["status"], "ready");
+    assert!(body.get("degraded").is_none());
+    assert!(body.get("degraded_mode").is_none());
+    assert_eq!(body["roles"]["encode"]["ready"], true);
+
+    // Encode worker turns NotReady -> 200 OK degraded text_only while the
+    // per-model section still reports `no_healthy_encode_worker`.
+    encode.set_status(WorkerStatus::NotReady);
+    recompute(&state, &registry, &router_config);
+    assert!(state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["ready"], false);
+    assert_eq!(body["models"][0]["reason"], "no_healthy_encode_worker");
+
+    // Losing decode while encode is down transitions degraded -> unready (503).
+    let decode = registry.get_by_url("http://d1:8080").unwrap();
+    decode.set_status(WorkerStatus::NotReady);
+    recompute(&state, &registry, &router_config);
+    let snapshot = state.readiness();
+    assert!(!snapshot.workers_ready);
+    assert_eq!(snapshot.degraded_mode, None);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_of(response).await;
+    assert_eq!(body["reason"], "insufficient healthy workers");
+    assert!(body.get("degraded").is_none());
+    assert!(body.get("degraded_mode").is_none());
+}
+
+/// Under SGLang prepared-input EPD, missing, unhealthy, or incompatible encode
+/// workers degrade readiness to `text_only` when a compatible prefill/decode
+/// pair exists, while incompatible or shed prefill/decode pairs stay `503`.
+#[tokio::test]
+async fn prepared_epd_readiness_degrades_with_compatible_pd_and_refuses_incompatible_pd() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make_worker = |url: &str, role: WorkerType, kv: &str, rev: &str, status: WorkerStatus| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = kv.into();
+        cap.model_revision = rev.into();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(status)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap());
+        let builder = if role == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+
+    let router_config = prepared_config();
+    let tokenizers = TokenizerRegistry::new();
+
+    // 0 E + compatible P/D -> 200 OK degraded text_only.
+    let compatible_pd = WorkerRegistry::new();
+    compatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9511",
+            WorkerType::Prefill,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    compatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9512",
+            WorkerType::Decode,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let state = probe_state();
+    state.recompute(&compatible_pd, &tokenizers, &router_config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["ready"], true);
+
+    // 0 E + overload-shed decode -> 503.
+    let decode = compatible_pd.get_by_url("grpc://127.0.0.1:9512").unwrap();
+    decode.set_overloaded(true);
+    compatible_pd.set_overload_shed(true);
+    state.recompute(&compatible_pd, &tokenizers, &router_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(state.readiness().degraded_mode, None);
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    compatible_pd.set_overload_shed(false);
+    decode.set_overloaded(false);
+
+    // 0 E + strict pairing with no transfer backend -> 503.
+    let strict_config = RouterConfig {
+        pd_pairing_mode: PdPairingMode::Strict,
+        ..router_config.clone()
+    };
+    state.recompute(&compatible_pd, &tokenizers, &strict_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // 0 E + incompatible P/D (nixl vs mooncake) -> 503.
+    let incompatible_pd = WorkerRegistry::new();
+    incompatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9521",
+            WorkerType::Prefill,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    incompatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9522",
+            WorkerType::Decode,
+            "nixl",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    state.recompute(&incompatible_pd, &tokenizers, &router_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // Unhealthy E + incompatible P/D -> still 503.
+    incompatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9520",
+            WorkerType::Encode,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    state.recompute(&incompatible_pd, &tokenizers, &router_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness().models[0].reason,
+        Some("no_healthy_encode_worker")
+    );
+
+    // Healthy but incompatible E + compatible P/D -> 200 OK degraded text_only.
+    let bad_encode = make_worker(
+        "grpc://127.0.0.1:9510",
+        WorkerType::Encode,
+        "mooncake",
+        "rev-mismatch",
+        WorkerStatus::Ready,
+    );
+    compatible_pd.register(Arc::clone(&bad_encode)).unwrap();
+    state.recompute(&compatible_pd, &tokenizers, &router_config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["ready"], false);
+    assert_eq!(body["models"][0]["reason"], "no_compatible_epd_pipeline");
+
+    // Unhealthy E + compatible P/D -> 200 OK degraded text_only with
+    // `no_healthy_encode_worker` on the model entry.
+    bad_encode.set_status(WorkerStatus::NotReady);
+    state.recompute(&compatible_pd, &tokenizers, &router_config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["reason"], "no_healthy_encode_worker");
+
+    // Adding a compatible healthy E recovers to full non-degraded readiness.
+    compatible_pd
+        .register(make_worker(
+            "grpc://127.0.0.1:9513",
+            WorkerType::Encode,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    state.recompute(&compatible_pd, &tokenizers, &router_config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert!(body.get("degraded").is_none());
+    assert!(body.get("degraded_mode").is_none());
+    assert_eq!(body["models"][0]["ready"], true);
+
+    // Bare P/D workers without `sglang_prepared` labels stay `200 OK`
+    // degraded `text_only` consistently whether a dead E is registered or
+    // deregistered, while losing D or half-configuring P/D stays `503`.
+    let make_bare = |url: &str, role: WorkerType, status: WorkerStatus| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let bare_pd = WorkerRegistry::new();
+    let bare_encode_id = bare_pd
+        .register(make_bare(
+            "grpc://127.0.0.1:9560",
+            WorkerType::Encode,
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    bare_pd
+        .register(make_bare(
+            "grpc://127.0.0.1:9561",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let bare_decode = make_bare(
+        "grpc://127.0.0.1:9562",
+        WorkerType::Decode,
+        WorkerStatus::Ready,
+    );
+    bare_pd.register(Arc::clone(&bare_decode)).unwrap();
+
+    let bare_state = probe_state();
+    bare_state.recompute(&bare_pd, &tokenizers, &router_config);
+    let response = bare_state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["reason"], "no_healthy_encode_worker");
+
+    // Losing the bare decode worker while encode is NotReady drops to 503.
+    bare_decode.set_status(WorkerStatus::NotReady);
+    bare_state.recompute(&bare_pd, &tokenizers, &router_config);
+    assert!(!bare_state.readiness().workers_ready);
+    assert_eq!(
+        bare_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    bare_decode.set_status(WorkerStatus::Ready);
+
+    // Deregistering the dead encode worker keeps the exact same 200 OK
+    // degraded `text_only` readiness.
+    bare_pd.remove(&bare_encode_id);
+    bare_state.recompute(&bare_pd, &tokenizers, &router_config);
+    let response = bare_state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body["models"][0]["ready"], true);
+
+    // Half-configured P (prepared) + D (bare) with NotReady E stays 503.
+    let half_prepared = WorkerRegistry::new();
+    half_prepared
+        .register(make_bare(
+            "grpc://127.0.0.1:9570",
+            WorkerType::Encode,
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    half_prepared
+        .register(make_worker(
+            "grpc://127.0.0.1:9571",
+            WorkerType::Prefill,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    half_prepared
+        .register(make_bare(
+            "grpc://127.0.0.1:9572",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let half_state = probe_state();
+    half_state.recompute(&half_prepared, &tokenizers, &router_config);
+    assert!(!half_state.readiness().workers_ready);
+    assert_eq!(
+        half_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Mixed bare/prepared rollout: registering a NotReady or Ready prepared
+    // prefill alongside a healthy bare P/D pair must NOT break text-only
+    // readiness (both with 0 E and with a NotReady E).
+    let mixed_rollout = WorkerRegistry::new();
+    mixed_rollout
+        .register(make_bare(
+            "grpc://127.0.0.1:9581",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_rollout
+        .register(make_bare(
+            "grpc://127.0.0.1:9582",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let rollout_prepared_p = make_worker(
+        "grpc://127.0.0.1:9583",
+        WorkerType::Prefill,
+        "mooncake",
+        "rev-a",
+        WorkerStatus::NotReady,
+    );
+    mixed_rollout
+        .register(Arc::clone(&rollout_prepared_p))
+        .unwrap();
+
+    let mixed_state = probe_state();
+    mixed_state.recompute(&mixed_rollout, &tokenizers, &router_config);
+    assert_eq!(mixed_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        mixed_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert!(mixed_state.readiness().models[0].ready);
+
+    // Same holds when the new prepared prefill turns Ready (before prepared
+    // decode joins) and when a NotReady encode worker is also registered.
+    rollout_prepared_p.set_status(WorkerStatus::Ready);
+    mixed_rollout
+        .register(make_worker(
+            "grpc://127.0.0.1:9580",
+            WorkerType::Encode,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    mixed_state.recompute(&mixed_rollout, &tokenizers, &router_config);
+    assert_eq!(mixed_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        mixed_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        mixed_state.readiness().models[0].reason,
+        Some("no_healthy_encode_worker")
+    );
+
+    // Mixed-runtime rollout under `PdPairingMode::Off`: a bare SGLang prefill
+    // and a bare vLLM decode cannot pair on the gRPC wire even under `Off`
+    // (with or without a NotReady prepared prefill or NotReady encoder), so
+    // readiness must stay 503 until a same-runtime bare decode joins.
+    let mixed_runtime = WorkerRegistry::new();
+    mixed_runtime
+        .register(make_bare(
+            "grpc://127.0.0.1:9591",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_runtime
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9592")
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    mixed_runtime
+        .register(make_worker(
+            "grpc://127.0.0.1:9593",
+            WorkerType::Prefill,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+
+    let mut pairing_off_config = router_config.clone();
+    pairing_off_config.pd_pairing_mode = PdPairingMode::Off;
+    let mixed_runtime_state = probe_state();
+    mixed_runtime_state.recompute(&mixed_runtime, &tokenizers, &pairing_off_config);
+    assert!(!mixed_runtime_state.readiness().workers_ready);
+    assert_eq!(
+        mixed_runtime_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        mixed_runtime_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // Registering a NotReady encoder alongside the mismatched bare pair still
+    // keeps gateway readiness at 503.
+    mixed_runtime
+        .register(make_worker(
+            "grpc://127.0.0.1:9590",
+            WorkerType::Encode,
+            "mooncake",
+            "rev-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    mixed_runtime_state.recompute(&mixed_runtime, &tokenizers, &pairing_off_config);
+    assert!(!mixed_runtime_state.readiness().workers_ready);
+    assert_eq!(
+        mixed_runtime_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Adding a healthy bare SGLang decode supplies a same-runtime gRPC pair ->
+    // gateway enters 200 OK degraded `text_only`.
+    mixed_runtime
+        .register(make_bare(
+            "grpc://127.0.0.1:9594",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_runtime_state.recompute(&mixed_runtime, &tokenizers, &pairing_off_config);
+    assert_eq!(
+        mixed_runtime_state.readiness_response().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        mixed_runtime_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Malformed `sglang_prepared` labels must not pass as a bare pair.
+    let malformed = WorkerRegistry::new();
+    for (url, role) in [
+        ("grpc://127.0.0.1:9595", WorkerType::Prefill),
+        ("grpc://127.0.0.1:9596", WorkerType::Decode),
+    ] {
+        malformed
+            .register(Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(PREPARED_MODEL))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Sglang)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .status(WorkerStatus::Ready)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .label(prepared_input::CAPABILITY_LABEL, r#"{"version":"1"}"#)
+                    .build(),
+            ))
+            .unwrap();
+    }
+    let malformed_state = probe_state();
+    malformed_state.recompute(&malformed, &tokenizers, &router_config);
+    assert!(!malformed_state.readiness().workers_ready);
+    assert_eq!(
+        malformed_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        malformed_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+}
+
+/// Pool-level overload fallback in SGLang EPD text-only readiness matches pair
+/// placement:
+/// - A compatible overloaded decode is NOT admitted while an available decode
+///   with a different pairing key exists in the pool, and IS admitted when it
+///   is the only otherwise-routable decode with shedding off.
+/// - Under a prefill policy that does not weigh load against affinity
+///   (`RoundRobin`), an overloaded paired prefill is NOT admitted while an
+///   available paired prefill exists; under `CacheAware`, it IS admitted.
+#[tokio::test]
+async fn prepared_epd_text_pair_overload_matches_pool_placement_rules() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make_keyed = |url: &str, role: WorkerType, key: &str, status: WorkerStatus| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = "mooncake".into();
+        cap.model_revision = key.into();
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label(
+                    prepared_input::CAPABILITY_LABEL,
+                    serde_json::to_string(&cap).unwrap(),
+                )
+                .label(prepared_input::PAIRING_KEY_LABEL, key)
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    let tokenizers = TokenizerRegistry::new();
+    let mut rr_config = prepared_config();
+    rr_config.policy = PolicyConfig::RoundRobin;
+
+    // Case 1: available P(key-a) + overloaded D(key-a) + available D(key-b)
+    // with shedding off -> decode pool is NOT all-vetoed, so D(key-a) is not
+    // lifted and readiness stays 503. Removing D(key-b) makes the decode pool
+    // all-vetoed so D(key-a) lifts and readiness becomes 200 text_only.
+    let decode_pool = WorkerRegistry::new();
+    decode_pool
+        .register(make_keyed(
+            "grpc://127.0.0.1:9601",
+            WorkerType::Prefill,
+            "key-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let d_a = make_keyed(
+        "grpc://127.0.0.1:9602",
+        WorkerType::Decode,
+        "key-a",
+        WorkerStatus::Ready,
+    );
+    d_a.set_overloaded(true);
+    decode_pool.register(Arc::clone(&d_a)).unwrap();
+    let d_b_id = decode_pool
+        .register(make_keyed(
+            "grpc://127.0.0.1:9603",
+            WorkerType::Decode,
+            "key-b",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+
+    let state = probe_state();
+    state.recompute(&decode_pool, &tokenizers, &rr_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    decode_pool.remove(&d_b_id);
+    state.recompute(&decode_pool, &tokenizers, &rr_config);
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Case 2: available P_A(key-a) with NotReady D_A(key-a) + overloaded
+    // P_B(key-b) with available D_B(key-b), shedding off:
+    // - RoundRobin does not lift overloaded P_B while paired P_A is available
+    //   -> 503.
+    // - CacheAware weighs load against affinity and lifts P_B -> 200 text_only.
+    let prefill_pool = WorkerRegistry::new();
+    prefill_pool
+        .register(make_keyed(
+            "grpc://127.0.0.1:9611",
+            WorkerType::Prefill,
+            "key-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    prefill_pool
+        .register(make_keyed(
+            "grpc://127.0.0.1:9612",
+            WorkerType::Decode,
+            "key-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    let p_b = make_keyed(
+        "grpc://127.0.0.1:9613",
+        WorkerType::Prefill,
+        "key-b",
+        WorkerStatus::Ready,
+    );
+    p_b.set_overloaded(true);
+    prefill_pool.register(Arc::clone(&p_b)).unwrap();
+    prefill_pool
+        .register(make_keyed(
+            "grpc://127.0.0.1:9614",
+            WorkerType::Decode,
+            "key-b",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+
+    let rr_state = probe_state();
+    rr_state.recompute(&prefill_pool, &tokenizers, &rr_config);
+    assert!(!rr_state.readiness().workers_ready);
+    assert_eq!(
+        rr_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let mut cache_aware_config = prepared_config();
+    cache_aware_config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1024);
+    let ca_state = probe_state();
+    ca_state.recompute(&prefill_pool, &tokenizers, &cache_aware_config);
+    assert_eq!(ca_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        ca_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Grand Central with attached PolicyRegistry: `PolicyRegistry::for_engine`
+    // puts `NoClassicPolicy` in the classic prefill slot, so readiness must
+    // read `InProcess::lifts_prefills` from the active Grand Central profile.
+    {
+        use smg_grand_central::{document::AppliedSpec, engine::InProcess};
+
+        let gc_ca_doc =
+            PolicySpec::pair_presets("cache_aware", "round_robin").expect("gc cache_aware pair");
+        let gc_ca_config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(gc_ca_doc.clone()),
+            ..prepared_config()
+        };
+        let gc_ca_policies = Arc::new(PolicyRegistry::of_config(&gc_ca_config));
+        gc_ca_policies.set_engine(Box::leak(Box::new(InProcess::new(
+            AppliedSpec::validate(&gc_ca_doc).expect("valid gc cache_aware spec"),
+        ))));
+        let gc_ca_state =
+            ProbeState::following(InFlightRequestTracker::new(), None, Some(&gc_ca_policies));
+        gc_ca_state.recompute(&prefill_pool, &tokenizers, &gc_ca_config);
+        assert_eq!(gc_ca_state.readiness_response().status(), StatusCode::OK);
+        assert_eq!(
+            gc_ca_state.readiness().degraded_mode,
+            Some(DEGRADED_MODE_TEXT_ONLY)
+        );
+
+        let gc_rr_doc =
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("gc round_robin pair");
+        let gc_rr_config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(gc_rr_doc.clone()),
+            ..prepared_config()
+        };
+        let gc_rr_policies = Arc::new(PolicyRegistry::of_config(&gc_rr_config));
+        gc_rr_policies.set_engine(Box::leak(Box::new(InProcess::new(
+            AppliedSpec::validate(&gc_rr_doc).expect("valid gc round_robin spec"),
+        ))));
+        let gc_rr_state =
+            ProbeState::following(InFlightRequestTracker::new(), None, Some(&gc_rr_policies));
+        gc_rr_state.recompute(&prefill_pool, &tokenizers, &gc_rr_config);
+        assert!(!gc_rr_state.readiness().workers_ready);
+        assert_eq!(
+            gc_rr_state.readiness_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
+/// Prepared-input pipeline overload lifting scopes to encoder-compatible P/D
+/// workers (matching multimodal placement): neither an available prefill on a
+/// different contract nor an available bare P/D pair suppresses overload
+/// fallback for a compatible prepared pipeline.
+#[tokio::test]
+async fn prepared_epd_pipeline_overload_lift_scopes_to_encoder_compatible_workers() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make_prepared = |url: &str, role: WorkerType, rev: &str, status: WorkerStatus| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = "mooncake".into();
+        cap.model_revision = rev.into();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(status)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap).unwrap(),
+            )
+            .label(prepared_input::PAIRING_KEY_LABEL, rev);
+        let builder = if role == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let make_bare = |url: &str, role: WorkerType| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    let tokenizers = TokenizerRegistry::new();
+    let mut rr_config = prepared_config();
+    rr_config.policy = PolicyConfig::RoundRobin;
+
+    // Mixed contract: healthy E_A / D_A + overloaded P_A on rev-a alongside
+    // healthy P_B + NotReady D_B on rev-b -> E_A only feeds rev-a, so P_A lifts
+    // and readiness reports full non-degraded EPD.
+    let mixed_contract = WorkerRegistry::new();
+    mixed_contract
+        .register(make_prepared(
+            "grpc://127.0.0.1:9620",
+            WorkerType::Encode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let p_a = make_prepared(
+        "grpc://127.0.0.1:9621",
+        WorkerType::Prefill,
+        "rev-a",
+        WorkerStatus::Ready,
+    );
+    p_a.set_overloaded(true);
+    mixed_contract.register(p_a).unwrap();
+    mixed_contract
+        .register(make_prepared(
+            "grpc://127.0.0.1:9622",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_contract
+        .register(make_prepared(
+            "grpc://127.0.0.1:9623",
+            WorkerType::Prefill,
+            "rev-b",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_contract
+        .register(make_prepared(
+            "grpc://127.0.0.1:9624",
+            WorkerType::Decode,
+            "rev-b",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+
+    let contract_state = probe_state();
+    contract_state.recompute(&mixed_contract, &tokenizers, &rr_config);
+    assert_eq!(contract_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(contract_state.readiness().degraded_mode, None);
+    assert!(contract_state.readiness().models[0].ready);
+
+    // Mixed bare/prepared rollout: healthy prepared E / D1 + overloaded
+    // prepared P1 alongside healthy bare P2 / D2 -> full non-degraded EPD
+    // while P1 is overloaded, then degrades to `text_only` once P1 goes NotReady.
+    let mixed_bare = WorkerRegistry::new();
+    mixed_bare
+        .register(make_prepared(
+            "grpc://127.0.0.1:9630",
+            WorkerType::Encode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let p_prep = make_prepared(
+        "grpc://127.0.0.1:9631",
+        WorkerType::Prefill,
+        "rev-a",
+        WorkerStatus::Ready,
+    );
+    p_prep.set_overloaded(true);
+    mixed_bare.register(Arc::clone(&p_prep)).unwrap();
+    mixed_bare
+        .register(make_prepared(
+            "grpc://127.0.0.1:9632",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    mixed_bare
+        .register(make_bare("grpc://127.0.0.1:9633", WorkerType::Prefill))
+        .unwrap();
+    mixed_bare
+        .register(make_bare("grpc://127.0.0.1:9634", WorkerType::Decode))
+        .unwrap();
+
+    let bare_state = probe_state();
+    bare_state.recompute(&mixed_bare, &tokenizers, &rr_config);
+    assert_eq!(bare_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(bare_state.readiness().degraded_mode, None);
+    assert!(bare_state.readiness().models[0].ready);
+
+    p_prep.set_status(WorkerStatus::NotReady);
+    bare_state.recompute(&mixed_bare, &tokenizers, &rr_config);
+    assert_eq!(bare_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        bare_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        bare_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // Fallback encoder union: E_A/P_A available with NotReady D_A on rev-a
+    // alongside overloaded E_B/P_B with available D_B on rev-b -> placement
+    // filters by the union (E_A | E_B), so available P_A cancels the prefill
+    // lift under RoundRobin and readiness must report `no_compatible_epd_pipeline`.
+    let union_fallback = WorkerRegistry::new();
+    union_fallback
+        .register(make_prepared(
+            "grpc://127.0.0.1:9635",
+            WorkerType::Encode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    union_fallback
+        .register(make_prepared(
+            "grpc://127.0.0.1:9636",
+            WorkerType::Prefill,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    union_fallback
+        .register(make_prepared(
+            "grpc://127.0.0.1:9637",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+    let e_b = make_prepared(
+        "grpc://127.0.0.1:9638",
+        WorkerType::Encode,
+        "rev-b",
+        WorkerStatus::Ready,
+    );
+    e_b.set_overloaded(true);
+    union_fallback.register(e_b).unwrap();
+    let p_b = make_prepared(
+        "grpc://127.0.0.1:9639",
+        WorkerType::Prefill,
+        "rev-b",
+        WorkerStatus::Ready,
+    );
+    p_b.set_overloaded(true);
+    union_fallback.register(p_b).unwrap();
+    union_fallback
+        .register(make_prepared(
+            "grpc://127.0.0.1:9640",
+            WorkerType::Decode,
+            "rev-b",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+
+    let union_state = probe_state();
+    union_state.recompute(&union_fallback, &tokenizers, &rr_config);
+    assert!(!union_state.readiness().workers_ready);
+    assert_eq!(
+        union_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+}
+
+/// Under SGLang prepared-input EPD, a liveness-stalled (`Wedged`) sole
+/// prefill or decode stays ready via `relaxed_pair`'s liveness tier for both
+/// full EPD pipelines and zero-encode `text_only` pairs (unless also
+/// overloaded under `--worker-overload-shed`).
+#[tokio::test]
+async fn prepared_epd_readiness_honors_liveness_fallback() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    let make_prepared = |url: &str, role: WorkerType| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = "mooncake".into();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap).unwrap(),
+            );
+        let builder = if role == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+
+    let tokenizers = TokenizerRegistry::new();
+    let router_config = prepared_config();
+
+    // Full prepared E/P/D fleet with a stalled sole prefill or decode stays
+    // 200 OK non-degraded under both shedding disabled and enabled.
+    let full_registry = WorkerRegistry::new();
+    let enc = make_prepared("grpc://127.0.0.1:9650", WorkerType::Encode);
+    let pre = make_prepared("grpc://127.0.0.1:9651", WorkerType::Prefill);
+    let dec = make_prepared("grpc://127.0.0.1:9652", WorkerType::Decode);
+    full_registry.register(Arc::clone(&enc)).unwrap();
+    full_registry.register(Arc::clone(&pre)).unwrap();
+    full_registry.register(Arc::clone(&dec)).unwrap();
+
+    let full_state = probe_state();
+    for shed in [false, true] {
+        full_registry.set_overload_shed(shed);
+
+        pre.set_stall(Some(StallReason::Wedged));
+        full_state.recompute(&full_registry, &tokenizers, &router_config);
+        assert_eq!(
+            full_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled prepared prefill must keep full EPD ready (shed={shed})"
+        );
+        assert_eq!(full_state.readiness().degraded_mode, None);
+        assert!(full_state.readiness().models[0].ready);
+        pre.set_stall(None);
+
+        dec.set_stall(Some(StallReason::Wedged));
+        full_state.recompute(&full_registry, &tokenizers, &router_config);
+        assert_eq!(
+            full_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled prepared decode must keep full EPD ready (shed={shed})"
+        );
+        assert_eq!(full_state.readiness().degraded_mode, None);
+        assert!(full_state.readiness().models[0].ready);
+        dec.set_stall(None);
+    }
+
+    // Zero-encode prepared P/D fleet with stalled prefill stays 200 OK
+    // `text_only`, unless the stalled prefill is also overloaded under shed.
+    let no_enc_registry = WorkerRegistry::new();
+    let no_enc_pre = make_prepared("grpc://127.0.0.1:9653", WorkerType::Prefill);
+    let no_enc_dec = make_prepared("grpc://127.0.0.1:9654", WorkerType::Decode);
+    no_enc_registry.register(Arc::clone(&no_enc_pre)).unwrap();
+    no_enc_registry.register(Arc::clone(&no_enc_dec)).unwrap();
+
+    let no_enc_state = probe_state();
+    no_enc_pre.set_stall(Some(StallReason::Wedged));
+    for shed in [false, true] {
+        no_enc_registry.set_overload_shed(shed);
+        no_enc_state.recompute(&no_enc_registry, &tokenizers, &router_config);
+        assert_eq!(
+            no_enc_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled prepared prefill without encode must stay text_only (shed={shed})"
+        );
+        assert_eq!(
+            no_enc_state.readiness().degraded_mode,
+            Some(DEGRADED_MODE_TEXT_ONLY)
+        );
+        assert!(no_enc_state.readiness().models[0].ready);
+    }
+
+    no_enc_pre.set_overloaded(true);
+    no_enc_registry.set_overload_shed(true);
+    no_enc_state.recompute(&no_enc_registry, &tokenizers, &router_config);
+    assert!(!no_enc_state.readiness().workers_ready);
+    assert_eq!(
+        no_enc_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        no_enc_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // Zero-encode mixed bare/prepared fleet with keyed prepared P/D:
+    // `P_bare` has no wire-compatible decode, so it does not suppress overload
+    // or liveness fallback for `(P_prep, D_prep)` under `RoundRobin`.
+    use crate::routers::grpc::common::stages::{WorkerSelectionMode, WorkerSelectionStage};
+
+    let mut rr_config = prepared_config();
+    rr_config.policy = PolicyConfig::RoundRobin;
+    let make_keyed_prepared = |url: &str, role: WorkerType, key: &str, status: WorkerStatus| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = "mooncake".into();
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label(
+                    prepared_input::CAPABILITY_LABEL,
+                    serde_json::to_string(&cap).unwrap(),
+                )
+                .label(prepared_input::PAIRING_KEY_LABEL, key)
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let mixed_text_registry = Arc::new(WorkerRegistry::new());
+    mixed_text_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9655")
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>)
+        .unwrap();
+    let prep_text_pre = make_keyed_prepared(
+        "grpc://127.0.0.1:9656",
+        WorkerType::Prefill,
+        "key-b",
+        WorkerStatus::Ready,
+    );
+    let prep_text_dec = make_keyed_prepared(
+        "grpc://127.0.0.1:9657",
+        WorkerType::Decode,
+        "key-b",
+        WorkerStatus::Ready,
+    );
+    mixed_text_registry
+        .register(Arc::clone(&prep_text_pre))
+        .unwrap();
+    mixed_text_registry
+        .register(Arc::clone(&prep_text_dec))
+        .unwrap();
+
+    let mixed_text_state = probe_state();
+    prep_text_pre.set_overloaded(true);
+    mixed_text_state.recompute(&mixed_text_registry, &tokenizers, &rr_config);
+    assert_eq!(
+        mixed_text_state.readiness_response().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        mixed_text_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert!(mixed_text_state.readiness().models[0].ready);
+
+    prep_text_pre.set_overloaded(false);
+    prep_text_pre.set_stall(Some(StallReason::Wedged));
+    for shed in [false, true] {
+        mixed_text_registry.set_overload_shed(shed);
+        mixed_text_state.recompute(&mixed_text_registry, &tokenizers, &rr_config);
+        assert_eq!(
+            mixed_text_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled prepared prefill beside bare prefill must lift (shed={shed})"
+        );
+        assert_eq!(
+            mixed_text_state.readiness().degraded_mode,
+            Some(DEGRADED_MODE_TEXT_ONLY)
+        );
+        assert!(mixed_text_state.readiness().models[0].ready);
+    }
+
+    // Adding a `NotReady` unkeyed prepared decode makes the available bare
+    // prefill wire-compatible in `PdPairIndex`, so under `RoundRobin` with
+    // shedding disabled neither overload nor liveness fallback lifts the keyed
+    // `(P_prep, D_prep)` pair and both readiness and plain-text placement return
+    // `503`.
+    let unkeyed_not_ready_dec = make_prepared("grpc://127.0.0.1:9658", WorkerType::Decode);
+    unkeyed_not_ready_dec.set_status(WorkerStatus::NotReady);
+    mixed_text_registry.register(unkeyed_not_ready_dec).unwrap();
+    mixed_text_registry.set_overload_shed(false);
+    let rr_policies = Arc::new(PolicyRegistry::of_config(&rr_config));
+    let rr_stage = WorkerSelectionStage::new(
+        Arc::clone(&mixed_text_registry),
+        rr_policies,
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+
+    prep_text_pre.set_stall(None);
+    prep_text_pre.set_overloaded(true);
+    mixed_text_state.recompute(&mixed_text_registry, &tokenizers, &rr_config);
+    assert_eq!(
+        mixed_text_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        mixed_text_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        rr_stage
+            .admit_epd_for_test(PREPARED_MODEL, false, false)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    prep_text_pre.set_overloaded(false);
+    prep_text_pre.set_stall(Some(StallReason::Wedged));
+    mixed_text_state.recompute(&mixed_text_registry, &tokenizers, &rr_config);
+    assert_eq!(
+        mixed_text_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        rr_stage
+            .admit_epd_for_test(PREPARED_MODEL, false, false)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+}
+
+fn prepared_vision_worker(
+    url: &str,
+    role: WorkerType,
+    runtime: openai_protocol::worker::RuntimeType,
+    version: u32,
+    rev: &str,
+    status: WorkerStatus,
+) -> Arc<dyn Worker> {
+    let mut cap = test_capability(role, 1);
+    cap.version = version;
+    cap.kv_backend = "mooncake".into();
+    cap.model_revision = rev.into();
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(runtime)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(status)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap).unwrap(),
+            )
+            .label(prepared_input::PAIRING_KEY_LABEL, rev)
+            .label(
+                "mm_processor",
+                if role == WorkerType::Encode {
+                    "smg"
+                } else {
+                    ""
+                },
+            )
+            .label("mm_media_ref_schemes", "http,https,data")
+            .build(),
+    )
+}
+
+use crate::routers::grpc::common::stages::{WorkerSelectionMode, WorkerSelectionStage};
+
+fn epd_probe_and_stage(
+    registry: &Arc<WorkerRegistry>,
+    router_config: &RouterConfig,
+    spec: Option<&PolicySpec>,
+) -> (Arc<ProbeState>, WorkerSelectionStage) {
+    use smg_grand_central::{document::AppliedSpec, engine::InProcess};
+
+    let policies = Arc::new(PolicyRegistry::of_config(router_config));
+    if let Some(doc) = spec {
+        policies.set_engine(Box::leak(Box::new(InProcess::new(
+            AppliedSpec::validate(doc).expect("valid gc spec"),
+        ))));
+    }
+    let state = ProbeState::following(InFlightRequestTracker::new(), None, Some(&policies));
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(registry),
+        policies,
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    (state, stage)
+}
+
+/// Under Classic (`!engine_decides`) with shedding disabled, when available
+/// encoders hold no non-liveness pair, Classic merges overload-vetoed encoders
+/// before `select_pair` (`relaxed_pair`) evaluates P/D liveness.
+///
+/// With available `E_A` + `Wedged` `P_A` + available `D_A` on revision A and
+/// overloaded `E_B` + available `P_B` + `NotReady` `D_B` on revision B:
+/// - Classic merges `E_B`, so `P_B`/`D_A` block liveness fallback (`503`
+///   readiness, `503` multimodal and plain-text placement). Enabling
+///   `overload_shed` prevents merging `E_B`, restoring full EPD readiness and
+///   placement on revision A.
+/// - Grand Central (`engine_decides`) opens only `E_A`, keeping full EPD
+///   readiness and multimodal placement on revision A even with shedding off.
+#[tokio::test]
+async fn prepared_epd_classic_merges_overloaded_encoders_before_liveness_fallback() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    let make = |url, role, rev, status| {
+        prepared_vision_worker(
+            url,
+            role,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+            rev,
+            status,
+        )
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9670",
+            WorkerType::Encode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let p_a = make(
+        "grpc://127.0.0.1:9671",
+        WorkerType::Prefill,
+        "rev-a",
+        WorkerStatus::Ready,
+    );
+    p_a.set_stall(Some(StallReason::Wedged));
+    registry.register(p_a).unwrap();
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9672",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+
+    let e_b = make(
+        "grpc://127.0.0.1:9673",
+        WorkerType::Encode,
+        "rev-b",
+        WorkerStatus::Ready,
+    );
+    e_b.set_overloaded(true);
+    registry.register(e_b).unwrap();
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9674",
+            WorkerType::Prefill,
+            "rev-b",
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9675",
+            WorkerType::Decode,
+            "rev-b",
+            WorkerStatus::NotReady,
+        ))
+        .unwrap();
+
+    let tokenizers = TokenizerRegistry::new();
+    let mut classic_config = RouterConfig {
+        grand_central: false,
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    registry.set_overload_shed(false);
+    let (classic_state, classic_stage) = epd_probe_and_stage(&registry, &classic_config, None);
+
+    classic_state.recompute(&registry, &tokenizers, &classic_config);
+    assert!(!classic_state.readiness().workers_ready);
+    assert_eq!(
+        classic_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(classic_state.readiness().degraded_mode, None);
+    assert_eq!(
+        classic_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        classic_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(
+        classic_stage
+            .admit_epd_for_test(PREPARED_MODEL, false, false)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    // With shedding enabled, Classic does not add `E_B`, so revision A
+    // succeeds via P/D liveness fallback.
+    registry.set_overload_shed(true);
+    classic_config.worker_overload_shed = true;
+    classic_state.recompute(&registry, &tokenizers, &classic_config);
+    assert_eq!(classic_state.readiness().degraded_mode, None);
+    assert!(classic_state.readiness().models[0].ready);
+    assert_eq!(
+        classic_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9670".into()],
+            "grpc://127.0.0.1:9671".into(),
+            "grpc://127.0.0.1:9672".into(),
+        ))
+    );
+
+    // Grand Central with shedding disabled opens only `E_A` and serves rev-a.
+    registry.set_overload_shed(false);
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    let (gc_state, gc_stage) = epd_probe_and_stage(&registry, &gc_config, Some(&gc_doc));
+
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert!(gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9670".into()],
+            "grpc://127.0.0.1:9671".into(),
+            "grpc://127.0.0.1:9672".into(),
+        ))
+    );
+}
+
+/// An available SGLang encoder advertising an unsupported `sglang_prepared`
+/// contract version or non-prepared runtime has no Grand Central encode class
+/// (`class == 0`), so it does not block Grand Central from lifting an
+/// overloaded compatible encoder when shedding is disabled.
+#[tokio::test]
+async fn prepared_epd_unsupported_encoder_version_does_not_block_grand_central_fallback() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make = |url, role, runtime, version| {
+        prepared_vision_worker(url, role, runtime, version, "key-v1", WorkerStatus::Ready)
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9680",
+            WorkerType::Encode,
+            RuntimeType::Sglang,
+            prepared_input::VERSION + 1,
+        ))
+        .unwrap();
+    let e_good = make(
+        "grpc://127.0.0.1:9681",
+        WorkerType::Encode,
+        RuntimeType::Sglang,
+        prepared_input::VERSION,
+    );
+    e_good.set_overloaded(true);
+    let e_good_id = registry.register(e_good).unwrap();
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9682",
+            WorkerType::Prefill,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+        ))
+        .unwrap();
+    registry
+        .register(make(
+            "grpc://127.0.0.1:9683",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+        ))
+        .unwrap();
+
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        ..prepared_config()
+    };
+    let (gc_state, gc_stage) = epd_probe_and_stage(&registry, &gc_config, Some(&gc_doc));
+    let tokenizers = TokenizerRegistry::new();
+
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(gc_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert!(gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9681".into()],
+            "grpc://127.0.0.1:9682".into(),
+            "grpc://127.0.0.1:9683".into(),
+        ))
+    );
+
+    // An available `Unspecified`-runtime encoder carrying a valid
+    // `sglang_prepared` label also has no Grand Central encode class and must
+    // not block lifting `e_good`.
+    let e_unspec_id = registry
+        .register(make(
+            "grpc://127.0.0.1:9684",
+            WorkerType::Encode,
+            RuntimeType::Unspecified,
+            prepared_input::VERSION,
+        ))
+        .unwrap();
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(gc_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert!(gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9681".into()],
+            "grpc://127.0.0.1:9682".into(),
+            "grpc://127.0.0.1:9683".into(),
+        ))
+    );
+    registry.remove(&e_unspec_id);
+
+    // With overload shedding enabled (in both the Grand Central spec and the
+    // registry), the overloaded compatible encoder cannot be lifted and the
+    // unsupported-version encoder stays unplaceable.
+    let mut gc_shed_doc = gc_doc.clone();
+    for binding in &mut gc_shed_doc.bindings {
+        let mut overload = OverloadSpec::default();
+        overload.shed_when_all_vetoed = true;
+        binding.overload = Some(overload);
+    }
+    let gc_shed_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_shed_doc.clone()),
+        worker_overload_shed: true,
+        ..prepared_config()
+    };
+    registry.set_overload_shed(true);
+    let (gc_shed_state, gc_shed_stage) =
+        epd_probe_and_stage(&registry, &gc_shed_config, Some(&gc_shed_doc));
+    gc_shed_state.recompute(&registry, &tokenizers, &gc_shed_config);
+    assert_eq!(
+        gc_shed_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        gc_shed_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        gc_shed_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    // Ready prepared-contract encoders missing `mm_processor=smg` or
+    // advertising `supports_vision=false` cannot serve multimodal
+    // prepared-input requests (which require `media_refs` and vision), so they
+    // must neither suppress lifting `e_good` nor recover pipeline readiness on
+    // their own (Ready or overloaded) beside `e_bad`.
+    let classic_config = RouterConfig {
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    let (classic_state, classic_stage) = epd_probe_and_stage(&registry, &classic_config, None);
+    let make_incomplete_encoder = |url: &str, supports_vision: &str, mm_processor: Option<&str>| {
+        let mut cap = test_capability(WorkerType::Encode, 1);
+        cap.version = prepared_input::VERSION;
+        cap.kv_backend = "mooncake".into();
+        cap.model_revision = "key-v1".into();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", supports_vision)
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap).unwrap(),
+            )
+            .label(prepared_input::PAIRING_KEY_LABEL, "key-v1");
+        let builder = match mm_processor {
+            Some(proc) => builder.label("mm_processor", proc),
+            None => builder,
+        };
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let incomplete_specs = [
+        ("grpc://127.0.0.1:9685", "true", None),
+        ("grpc://127.0.0.1:9686", "false", Some("smg")),
+    ];
+
+    registry.set_overload_shed(false);
+    for (url, supports_vision, mm_processor) in incomplete_specs {
+        let enc_id = registry
+            .register(make_incomplete_encoder(url, supports_vision, mm_processor))
+            .unwrap();
+        for (state, stage, cfg) in [
+            (&gc_state, &gc_stage, &gc_config),
+            (&classic_state, &classic_stage, &classic_config),
+        ] {
+            state.recompute(&registry, &tokenizers, cfg);
+            assert_eq!(state.readiness_response().status(), StatusCode::OK);
+            assert_eq!(state.readiness().degraded_mode, None);
+            assert!(state.readiness().models[0].ready);
+            assert_eq!(
+                stage.admit_epd_for_test(PREPARED_MODEL, true, true).await,
+                Ok((
+                    vec!["grpc://127.0.0.1:9681".into()],
+                    "grpc://127.0.0.1:9682".into(),
+                    "grpc://127.0.0.1:9683".into(),
+                ))
+            );
+        }
+        registry.remove(&enc_id);
+    }
+
+    // Removing `e_good` leaves only `e_bad` plus the incomplete encoder.
+    registry.remove(&e_good_id);
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(
+        gc_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        gc_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    for (url, supports_vision, mm_processor) in incomplete_specs {
+        let enc = make_incomplete_encoder(url, supports_vision, mm_processor);
+        let enc_id = registry.register(Arc::clone(&enc)).unwrap();
+        for overloaded in [true, false] {
+            enc.set_overloaded(overloaded);
+            for (state, stage, cfg) in [
+                (&gc_state, &gc_stage, &gc_config),
+                (&classic_state, &classic_stage, &classic_config),
+            ] {
+                state.recompute(&registry, &tokenizers, cfg);
+                assert_eq!(state.readiness_response().status(), StatusCode::OK);
+                assert_eq!(
+                    state.readiness().degraded_mode,
+                    Some(DEGRADED_MODE_TEXT_ONLY)
+                );
+                assert_eq!(
+                    state.readiness().models[0].reason,
+                    Some("no_compatible_epd_pipeline")
+                );
+                assert_eq!(
+                    stage.admit_epd_for_test(PREPARED_MODEL, true, true).await,
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                );
+            }
+        }
+        registry.remove(&enc_id);
+    }
+}
+
+/// Non-SGLang EPD readiness requires a same-model prefill/decode pair before
+/// reporting `200 text_only`, and clears `text_only` only when a model has a
+/// full healthy encode/prefill/decode pipeline (not when an encode worker
+/// registers for an unserved model).
+#[tokio::test]
+async fn non_sglang_epd_readiness_requires_same_model_pair_and_pipeline() {
+    let router_config = config(RoutingMode::EncodePrefillDecode {
+        encode_urls: vec![],
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        encode_policy: None,
+        prefill_policy: None,
+        decode_policy: None,
+    });
+
+    // Model A has only Prefill, Model B has only Decode -> global role counts
+    // are non-zero, but neither model has a text pair -> must stay 503.
+    let disjoint = WorkerRegistry::new();
+    disjoint
+        .register(worker(
+            "http://p-a:8080",
+            "model-a",
+            WorkerType::Prefill,
+            ConnectionMode::Http,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    disjoint
+        .register(worker(
+            "http://d-b:8080",
+            "model-b",
+            WorkerType::Decode,
+            ConnectionMode::Http,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    let state = probe_state();
+    recompute(&state, &disjoint, &router_config);
+    assert!(!state.readiness().workers_ready);
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Adding Model A's Decode yields a same-model text pair -> 200 text_only.
+    disjoint
+        .register(worker(
+            "http://d-a:8080",
+            "model-a",
+            WorkerType::Decode,
+            ConnectionMode::Http,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    recompute(&state, &disjoint, &router_config);
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Registering a healthy Encode for Model B (which has no Prefill) must NOT
+    // clear `text_only`.
+    disjoint
+        .register(worker(
+            "http://e-b:8080",
+            "model-b",
+            WorkerType::Encode,
+            ConnectionMode::Http,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    recompute(&state, &disjoint, &router_config);
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Registering a healthy Encode for Model A completes a same-model E/P/D
+    // pipeline -> clears `text_only`.
+    disjoint
+        .register(worker(
+            "http://e-a:8080",
+            "model-a",
+            WorkerType::Encode,
+            ConnectionMode::Http,
+            WorkerStatus::Ready,
+        ))
+        .unwrap();
+    recompute(&state, &disjoint, &router_config);
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(state.readiness().degraded_mode, None);
+
+    // Non-SGLang gRPC EPD (vLLM) with an overloaded Decode:
+    // - Shedding on -> overloaded Decode is excluded, so readiness returns 503
+    //   and the model entry reports `no_compatible_epd_pipeline`.
+    // - Shedding off -> all-vetoed Decode pool lifts, so readiness returns 200
+    //   `text_only`.
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    let vllm_registry = WorkerRegistry::new();
+    let vllm_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9641")
+            .model(ModelCard::new("qwen-vllm"))
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_consumer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    );
+    vllm_registry.register(Arc::clone(&vllm_prefill)).unwrap();
+    let vllm_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9642")
+            .model(ModelCard::new("qwen-vllm"))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    vllm_decode.set_overloaded(true);
+    vllm_registry.register(Arc::clone(&vllm_decode)).unwrap();
+
+    let vllm_state = probe_state();
+    vllm_registry.set_overload_shed(true);
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert!(!vllm_state.readiness().workers_ready);
+    assert_eq!(
+        vllm_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        vllm_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    vllm_registry.set_overload_shed(false);
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert_eq!(vllm_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        vllm_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+
+    // Liveness-stalled (Wedged) sole Prefill or Decode remains ready through
+    // `placement::relaxed_pair`'s liveness fallback both with shedding
+    // disabled and enabled.
+    vllm_decode.set_overloaded(false);
+    let vllm_encode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9640")
+            .model(ModelCard::new("qwen-vllm"))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    );
+    vllm_registry.register(Arc::clone(&vllm_encode)).unwrap();
+
+    for shed in [false, true] {
+        vllm_registry.set_overload_shed(shed);
+
+        // Sole prefill wedged -> still 200 OK non-degraded.
+        vllm_prefill.set_stall(Some(StallReason::Wedged));
+        recompute(&vllm_state, &vllm_registry, &router_config);
+        assert_eq!(
+            vllm_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled sole prefill must stay ready (shed={shed})"
+        );
+        assert_eq!(vllm_state.readiness().degraded_mode, None);
+        assert!(vllm_state.readiness().models[0].ready);
+        vllm_prefill.set_stall(None);
+
+        // Sole decode wedged -> still 200 OK non-degraded.
+        vllm_decode.set_stall(Some(StallReason::Wedged));
+        recompute(&vllm_state, &vllm_registry, &router_config);
+        assert_eq!(
+            vllm_state.readiness_response().status(),
+            StatusCode::OK,
+            "stalled sole decode must stay ready (shed={shed})"
+        );
+        assert_eq!(vllm_state.readiness().degraded_mode, None);
+        assert!(vllm_state.readiness().models[0].ready);
+        vllm_decode.set_stall(None);
+    }
+
+    // Ready but unadmitted non-SGLang Encode workers (Wedged, overload-shed,
+    // or open circuit breaker) keep gateway readiness in degraded `text_only`
+    // AND report `models[0].ready == false` (`no_compatible_epd_pipeline`).
+    vllm_registry.set_overload_shed(false);
+    vllm_encode.set_stall(Some(StallReason::Wedged));
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert_eq!(vllm_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        vllm_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert!(!vllm_state.readiness().models[0].ready);
+    assert_eq!(
+        vllm_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    vllm_encode.set_stall(None);
+
+    vllm_encode.set_overloaded(true);
+    vllm_registry.set_overload_shed(false);
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert_eq!(vllm_state.readiness().degraded_mode, None);
+    assert!(vllm_state.readiness().models[0].ready);
+
+    vllm_registry.set_overload_shed(true);
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert_eq!(vllm_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        vllm_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert!(!vllm_state.readiness().models[0].ready);
+    assert_eq!(
+        vllm_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    vllm_encode.set_overloaded(false);
+    vllm_registry.set_overload_shed(false);
+
+    while vllm_encode.circuit_breaker_can_execute() {
+        vllm_encode.record_circuit_breaker_outcome(false);
+    }
+    recompute(&vllm_state, &vllm_registry, &router_config);
+    assert_eq!(vllm_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        vllm_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert!(!vllm_state.readiness().models[0].ready);
+    assert_eq!(
+        vllm_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    // EC connector compatibility + Grand Central encoder overload parity for
+    // non-SGLang vLLM EPD:
+    // - An available Encode with a mismatched `ec_connector` cannot drive
+    //   `vllm_prefill`, keeping the gateway in degraded `text_only`.
+    // - Adding an overloaded compatible Encode makes Classic rescue (`None`),
+    //   while Grand Central (`engine_decides`) still reports `text_only` while
+    //   the incompatible encoder stays available, then rescues once it is
+    //   overloaded too.
+    use smg_grand_central::{document::AppliedSpec, engine::InProcess};
+
+    use crate::routers::grpc::common::stages::{WorkerSelectionMode, WorkerSelectionStage};
+
+    let ec_registry = Arc::new(WorkerRegistry::new());
+    ec_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9643")
+                .model(ModelCard::new("qwen-vllm-ec"))
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("supports_vision", "true")
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_consumer")
+                .label("ec_connector", "ECCPUConnector")
+                .build(),
+        ) as Arc<dyn Worker>)
+        .unwrap();
+    ec_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9644")
+                .model(ModelCard::new("qwen-vllm-ec"))
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("supports_vision", "true")
+                .build(),
+        ) as Arc<dyn Worker>)
+        .unwrap();
+    let mismatch_encode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9645")
+            .model(ModelCard::new("qwen-vllm-ec"))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "MismatchConnector")
+            .build(),
+    );
+    ec_registry.register(Arc::clone(&mismatch_encode)).unwrap();
+
+    let ec_classic_state = probe_state();
+    recompute(&ec_classic_state, &ec_registry, &router_config);
+    assert_eq!(
+        ec_classic_state.readiness_response().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ec_classic_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        ec_classic_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+
+    let compat_overloaded_encode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9646")
+            .model(ModelCard::new("qwen-vllm-ec"))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    );
+    compat_overloaded_encode.set_overloaded(true);
+    ec_registry.register(compat_overloaded_encode).unwrap();
+
+    recompute(&ec_classic_state, &ec_registry, &router_config);
+    assert_eq!(ec_classic_state.readiness().degraded_mode, None);
+    assert!(ec_classic_state.readiness().models[0].ready);
+
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        ..router_config.clone()
+    };
+    let gc_policies = Arc::new(PolicyRegistry::of_config(&gc_config));
+    gc_policies.set_engine(Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate(&gc_doc).expect("valid gc spec"),
+    ))));
+    let ec_gc_state =
+        ProbeState::following(InFlightRequestTracker::new(), None, Some(&gc_policies));
+    let gc_stage = WorkerSelectionStage::new(
+        Arc::clone(&ec_registry),
+        gc_policies,
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    recompute(&ec_gc_state, &ec_registry, &gc_config);
+    assert_eq!(ec_gc_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        ec_gc_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        ec_gc_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test("qwen-vllm-ec", true, false)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    mismatch_encode.set_overloaded(true);
+    recompute(&ec_gc_state, &ec_registry, &gc_config);
+    assert_eq!(ec_gc_state.readiness().degraded_mode, None);
+    assert!(ec_gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test("qwen-vllm-ec", true, false)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9646".into()],
+            "grpc://127.0.0.1:9643".into(),
+            "grpc://127.0.0.1:9644".into(),
+        ))
+    );
+
+    // TokenSpeed Rendezvous EPD: no EC labels are needed; matching runtimes
+    // yield full non-degraded readiness while mismatched runtimes degrade to
+    // `text_only`.
+    let ts_registry = WorkerRegistry::new();
+    for (url, role, runtime) in [
+        (
+            "grpc://127.0.0.1:9647",
+            WorkerType::Encode,
+            RuntimeType::TokenSpeed,
+        ),
+        (
+            "grpc://127.0.0.1:9648",
+            WorkerType::Prefill,
+            RuntimeType::TokenSpeed,
+        ),
+        (
+            "grpc://127.0.0.1:9649",
+            WorkerType::Decode,
+            RuntimeType::TokenSpeed,
+        ),
+    ] {
+        ts_registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("qwen-ts"))
+                    .worker_type(role)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .status(WorkerStatus::Ready)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            ) as Arc<dyn Worker>)
+            .unwrap();
+    }
+    let ts_state = probe_state();
+    recompute(&ts_state, &ts_registry, &router_config);
+    assert_eq!(ts_state.readiness().degraded_mode, None);
+    assert!(ts_state.readiness().models[0].ready);
+}
+
+/// A healthy compatible SGLang EPD fleet waiting only on tokenizer autoload
+/// stays 503 with reason `"tokenizer not yet registered"` and is not marked
+/// degraded.
+#[tokio::test]
+async fn prepared_epd_readiness_is_not_degraded_while_waiting_for_tokenizer() {
+    let state = probe_state();
+    let registry = prepared_pool("mooncake");
+    let mut router_config = prepared_config();
+    router_config.disable_tokenizer_autoload = false;
+    let tokenizers = TokenizerRegistry::new();
+
+    state.recompute(&registry, &tokenizers, &router_config);
+    let snapshot = state.readiness();
+    assert!(snapshot.workers_ready);
+    assert!(!snapshot.tokenizers_ready);
+    assert_eq!(snapshot.degraded_mode, None);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_of(response).await;
+    assert_eq!(body["reason"], "tokenizer not yet registered");
+    assert!(body.get("degraded").is_none());
+}
+
+/// An EPD gateway with zero encode workers or a `NotReady` encode worker stays
+/// `503` with `degraded_mode == None` while waiting on tokenizer autoload,
+/// enters degraded `text_only` mode once the tokenizer registers, and clears
+/// `degraded_mode` back to `None` if the tokenizer is later removed.
+#[tokio::test]
+async fn epd_readiness_gates_degraded_mode_on_tokenizer_readiness_without_encode() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make_worker = |url: &str, role: WorkerType, status: WorkerStatus| {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = "mooncake".into();
+        let builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(status)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap());
+        let builder = if role == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+
+    let mut router_config = prepared_config();
+    router_config.disable_tokenizer_autoload = false;
+
+    for with_unhealthy_encode in [false, true] {
+        let state = probe_state();
+        let registry = WorkerRegistry::new();
+        registry
+            .register(make_worker(
+                "grpc://127.0.0.1:9531",
+                WorkerType::Prefill,
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+        registry
+            .register(make_worker(
+                "grpc://127.0.0.1:9532",
+                WorkerType::Decode,
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+        if with_unhealthy_encode {
+            registry
+                .register(make_worker(
+                    "grpc://127.0.0.1:9530",
+                    WorkerType::Encode,
+                    WorkerStatus::NotReady,
+                ))
+                .unwrap();
+        }
+
+        // Tokenizer not yet registered -> 503 and degraded_mode must be None.
+        state.recompute_with(&registry, &router_config, |_| false, MmProcessingMode::Auto);
+        let snapshot = state.readiness();
+        assert!(snapshot.workers_ready);
+        assert!(!snapshot.tokenizers_ready);
+        assert_eq!(snapshot.degraded_mode, None);
+        let response = state.readiness_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = json_of(response).await;
+        assert_eq!(body["reason"], "tokenizer not yet registered");
+
+        // Tokenizer registers -> 200 OK degraded text_only.
+        state.recompute_with(&registry, &router_config, |_| true, MmProcessingMode::Auto);
+        let snapshot = state.readiness();
+        assert!(snapshot.workers_ready && snapshot.tokenizers_ready);
+        assert_eq!(snapshot.degraded_mode, Some(DEGRADED_MODE_TEXT_ONLY));
+        let response = state.readiness_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(body["degraded"], true);
+        assert_eq!(body["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+
+        // Tokenizer removed -> 503 and degraded_mode clears to None.
+        state.recompute_with(&registry, &router_config, |_| false, MmProcessingMode::Auto);
+        let snapshot = state.readiness();
+        assert!(!snapshot.tokenizers_ready);
+        assert_eq!(snapshot.degraded_mode, None);
+        assert_eq!(
+            state.readiness_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
+/// In a multi-model SGLang EPD gateway, a ready text-only model with zero
+/// encode workers must not mask the absence of any compatible encode pipeline;
+/// conversely, one model with a healthy compatible encode pipeline keeps the
+/// gateway non-degraded while another model's dead encode pool is reported in
+/// `models`.
+#[tokio::test]
+async fn prepared_epd_multi_model_readiness_tracks_encode_pipeline_per_model() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make_worker =
+        |url: &str, model: &str, role: WorkerType, rev: &str, status: WorkerStatus| {
+            let mut cap = test_capability(role, 1);
+            cap.kv_backend = "mooncake".into();
+            cap.model_revision = rev.into();
+            let builder = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("sglang_prepared", serde_json::to_string(&cap).unwrap());
+            let builder = if role == WorkerType::Encode {
+                builder.label("mm_processor", "smg")
+            } else {
+                builder
+            };
+            Arc::new(builder.build()) as Arc<dyn Worker>
+        };
+
+    let router_config = prepared_config();
+    let tokenizers = TokenizerRegistry::new();
+
+    // Case A: model-a has healthy incompatible E + compatible P/D, model-b has
+    // 0 E + compatible P/D. No model holds a compatible encode pipeline ->
+    // gateway stays 200 OK degraded `text_only`.
+    let registry_a = WorkerRegistry::new();
+    for worker in [
+        make_worker(
+            "grpc://127.0.0.1:9540",
+            "model-a",
+            WorkerType::Encode,
+            "rev-mismatch",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9541",
+            "model-a",
+            WorkerType::Prefill,
+            "rev-a",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9542",
+            "model-a",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9543",
+            "model-b",
+            WorkerType::Prefill,
+            "rev-b",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9544",
+            "model-b",
+            WorkerType::Decode,
+            "rev-b",
+            WorkerStatus::Ready,
+        ),
+    ] {
+        registry_a.register(worker).unwrap();
+    }
+    let state_a = probe_state();
+    state_a.recompute(&registry_a, &tokenizers, &router_config);
+    let response_a = state_a.readiness_response();
+    assert_eq!(response_a.status(), StatusCode::OK);
+    let body_a = json_of(response_a).await;
+    assert_eq!(body_a["degraded"], true);
+    assert_eq!(body_a["degraded_mode"], DEGRADED_MODE_TEXT_ONLY);
+    assert_eq!(body_a["roles"]["encode"]["ready"], true);
+    assert_eq!(body_a["models"][0]["model"], "model-a");
+    assert_eq!(body_a["models"][0]["reason"], "no_compatible_epd_pipeline");
+    assert_eq!(body_a["models"][1]["model"], "model-b");
+    assert_eq!(body_a["models"][1]["ready"], true);
+
+    // Case B: model-a has NotReady E + compatible P/D, model-b has healthy
+    // compatible E+P+D -> gateway is 200 OK non-degraded while model-a reports
+    // `no_healthy_encode_worker` and model-b is `ready: true`.
+    let registry_b = WorkerRegistry::new();
+    for worker in [
+        make_worker(
+            "grpc://127.0.0.1:9550",
+            "model-a",
+            WorkerType::Encode,
+            "rev-a",
+            WorkerStatus::NotReady,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9551",
+            "model-a",
+            WorkerType::Prefill,
+            "rev-a",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9552",
+            "model-a",
+            WorkerType::Decode,
+            "rev-a",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9553",
+            "model-b",
+            WorkerType::Encode,
+            "rev-b",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9554",
+            "model-b",
+            WorkerType::Prefill,
+            "rev-b",
+            WorkerStatus::Ready,
+        ),
+        make_worker(
+            "grpc://127.0.0.1:9555",
+            "model-b",
+            WorkerType::Decode,
+            "rev-b",
+            WorkerStatus::Ready,
+        ),
+    ] {
+        registry_b.register(worker).unwrap();
+    }
+    let state_b = probe_state();
+    state_b.recompute(&registry_b, &tokenizers, &router_config);
+    let response_b = state_b.readiness_response();
+    assert_eq!(response_b.status(), StatusCode::OK);
+    let body_b = json_of(response_b).await;
+    assert!(body_b.get("degraded").is_none());
+    assert!(body_b.get("degraded_mode").is_none());
+    assert_eq!(body_b["models"][0]["model"], "model-a");
+    assert_eq!(body_b["models"][0]["ready"], false);
+    assert_eq!(body_b["models"][0]["reason"], "no_healthy_encode_worker");
+    assert_eq!(body_b["models"][1]["model"], "model-b");
+    assert_eq!(body_b["models"][1]["ready"], true);
 }
 
 /// A pool the two words tell apart ([`prepared_pool`], one fitting

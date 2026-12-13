@@ -649,18 +649,21 @@ mod prepared_input_plan {
         cap.receive_endpoint = "10.0.0.9:5000".into();
         cap.ready = true;
         update(&mut cap);
-        Arc::new(
-            BasicWorkerBuilder::new(format!("grpc://{role}.service:30000"))
-                .runtime_type(runtime)
-                .connection_mode(ConnectionMode::Grpc)
-                .worker_type(worker_type)
-                .health_config(no_health_check())
-                .label(
-                    prepared_input::CAPABILITY_LABEL,
-                    serde_json::to_string(&cap).unwrap(),
-                )
-                .build(),
-        )
+        let builder = BasicWorkerBuilder::new(format!("grpc://{role}.service:30000"))
+            .runtime_type(runtime)
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(worker_type)
+            .health_config(no_health_check())
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap).unwrap(),
+            );
+        let builder = if worker_type == WorkerType::Encode {
+            builder.label("mm_processor", "smg")
+        } else {
+            builder
+        };
+        Arc::new(builder.build())
     }
 
     fn ready_workers(make: impl Fn(&str) -> Arc<dyn Worker>) -> [Arc<dyn Worker>; 3] {

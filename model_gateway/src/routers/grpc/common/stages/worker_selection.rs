@@ -2056,6 +2056,57 @@ impl WorkerSelectionStage {
         })
     }
 
+    /// Test helper exercising EPD plain-text or single-image placement through
+    /// [`Self::admit_encode_prefill_decode_workers`] without constructing a
+    /// full [`RequestContext`].
+    #[cfg(test)]
+    pub(crate) async fn admit_epd_for_test(
+        &self,
+        model: &str,
+        with_image: bool,
+        media_refs: bool,
+    ) -> Result<(Vec<String>, String, String), http::StatusCode> {
+        let hashes: &[Vec<u8>] = if with_image { &[vec![0x42]] } else { &[] };
+        let ((encoders, prefill, decode, _), _) = self
+            .admit_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default,
+                None,
+                hashes,
+                EpdDemands {
+                    wire: None,
+                    encode: MediaDemands {
+                        media_refs,
+                        vision: with_image,
+                        pipeline: PipelinePin::Any,
+                        refs_stripped_decode: false,
+                        hints: false,
+                        detail: false,
+                    },
+                    decode_vision: false,
+                    image_fanout: false,
+                    partition: CachePartitionDemand::default(),
+                },
+                || {
+                    let mut stated = EncodeStated::default();
+                    if with_image {
+                        stated.media.images = 1;
+                    }
+                    stated
+                },
+            )
+            .await
+            .map_err(|resp| resp.status())?;
+        Ok((
+            encoders
+                .into_iter()
+                .map(|a| a.worker.url().to_string())
+                .collect(),
+            prefill.url().to_string(),
+            decode.url().to_string(),
+        ))
+    }
+
     /// Asks the controller this gateway is under for an encode request's
     /// pair and its items' encoders: the first half of the asked placement
     /// ([`placement::Asking::ask_pair`]), over the generation as it stands
@@ -22308,6 +22359,497 @@ mod tests {
             assert_eq!(assigned_b[0].worker.url(), "grpc://127.0.0.1:8970");
             assert_eq!(prefill_sel.url(), "grpc://127.0.0.1:8972");
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
+        }
+    }
+
+    /// Plain-text requests (including multipart text-only chat) succeed on the
+    /// prefill/decode pair with no encode assignments when zero encode workers
+    /// are registered or when all encode workers are `NotReady` or
+    /// overload-shed, while multimodal requests fail cleanly with `503`. Holds
+    /// across SGLang `PreparedInput`, vLLM `Push`, and TokenSpeed `Rendezvous`,
+    /// under both Classic and Grand Central InProcess placement.
+    #[tokio::test]
+    async fn epd_selection_serves_plain_text_and_rejects_multimodal_without_healthy_encode() {
+        use openai_protocol::{chat::ChatCompletionRequest, worker::WorkerStatus};
+        use smg_grand_central::document::AppliedSpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            routers::{
+                common::placement::tests::engine_on,
+                grpc::common::stages::encode::{
+                    plan_prepared_input, test_capability, test_components,
+                },
+            },
+        };
+
+        let make_policies = |grand_central: bool, overload_shed: bool| -> Arc<PolicyRegistry> {
+            if !grand_central {
+                return Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+            }
+            let config = RouterConfig {
+                mode: RoutingMode::EncodePrefillDecode {
+                    encode_urls: vec![],
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    encode_policy: None,
+                    prefill_policy: None,
+                    decode_policy: None,
+                },
+                policy: PolicyConfig::RoundRobin,
+                connection_mode: ConnectionMode::Grpc,
+                worker_overload_shed: overload_shed,
+                ..RouterConfig::default()
+            };
+            let document = config.policy_document().expect("epd policy document");
+            let policies = PolicyRegistry::for_engine(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig::default(),
+            );
+            engine_on(
+                &policies,
+                AppliedSpec::validate(&document).expect("valid epd document"),
+            );
+            Arc::new(policies)
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum EncodeCase {
+            Absent,
+            NotReady,
+            OverloadShed,
+        }
+
+        let build_worker = |url: &str,
+                            model: &str,
+                            runtime: RuntimeType,
+                            role: WorkerType,
+                            status: WorkerStatus| {
+            let mut builder = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(role)
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(no_health_check())
+                .label("supports_vision", "true");
+            match runtime {
+                RuntimeType::Sglang => {
+                    let mut cap = test_capability(role, 1);
+                    cap.embedding_backend = "mooncake".into();
+                    builder = builder
+                        .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                        .label("sglang_prepared_key", "same-pd-contract")
+                        .label(
+                            "mm_processor",
+                            if role == WorkerType::Encode {
+                                "smg"
+                            } else {
+                                ""
+                            },
+                        )
+                        .label("mm_media_ref_schemes", "http,https,data");
+                }
+                RuntimeType::Vllm => {
+                    let ec_role = match role {
+                        WorkerType::Encode => "ec_producer",
+                        WorkerType::Prefill => "ec_consumer",
+                        _ => "",
+                    };
+                    builder = builder.label("supports_ec_transfer", "true");
+                    if !ec_role.is_empty() {
+                        builder = builder
+                            .label("ec_role", ec_role)
+                            .label("ec_connector", "ECCPUConnector");
+                    }
+                }
+                RuntimeType::TokenSpeed => {}
+                _ => panic!("test covers only EPD runtimes"),
+            }
+            Arc::new(builder.build()) as Arc<dyn Worker>
+        };
+
+        let model = "epd-no-encode-model";
+        let runtimes = [
+            (RuntimeType::Sglang, 8980u16),
+            (RuntimeType::Vllm, 8983u16),
+            (RuntimeType::TokenSpeed, 8986u16),
+        ];
+
+        for grand_central in [false, true] {
+            for (runtime, base_port) in runtimes {
+                for case in [
+                    EncodeCase::Absent,
+                    EncodeCase::NotReady,
+                    EncodeCase::OverloadShed,
+                ] {
+                    let registry = Arc::new(WorkerRegistry::new());
+                    let prefill_url = format!("grpc://127.0.0.1:{}", base_port + 1);
+                    let decode_url = format!("grpc://127.0.0.1:{}", base_port + 2);
+                    registry
+                        .register(build_worker(
+                            &prefill_url,
+                            model,
+                            runtime,
+                            WorkerType::Prefill,
+                            WorkerStatus::Ready,
+                        ))
+                        .unwrap();
+                    registry
+                        .register(build_worker(
+                            &decode_url,
+                            model,
+                            runtime,
+                            WorkerType::Decode,
+                            WorkerStatus::Ready,
+                        ))
+                        .unwrap();
+
+                    match case {
+                        EncodeCase::Absent => {}
+                        EncodeCase::NotReady => {
+                            registry
+                                .register(build_worker(
+                                    &format!("grpc://127.0.0.1:{base_port}"),
+                                    model,
+                                    runtime,
+                                    WorkerType::Encode,
+                                    WorkerStatus::NotReady,
+                                ))
+                                .unwrap();
+                        }
+                        EncodeCase::OverloadShed => {
+                            let enc = build_worker(
+                                &format!("grpc://127.0.0.1:{base_port}"),
+                                model,
+                                runtime,
+                                WorkerType::Encode,
+                                WorkerStatus::Ready,
+                            );
+                            registry.register(Arc::clone(&enc)).unwrap();
+                            registry.set_overload_shed(true);
+                            registry.set_worker_overloaded(&enc, true);
+                        }
+                    }
+
+                    let stage = WorkerSelectionStage::new(
+                        Arc::clone(&registry),
+                        make_policies(grand_central, matches!(case, EncodeCase::OverloadShed)),
+                        WorkerSelectionMode::EncodePrefillDecode,
+                        None,
+                    );
+
+                    // 1. Plain-text request selects P/D cleanly with no encode
+                    //    assignments; under SGLang prepared-input, multipart
+                    //    text-only chat also produces no prepared-input plan.
+                    if runtime == RuntimeType::Sglang {
+                        let chat_req: ChatCompletionRequest =
+                            serde_json::from_value(serde_json::json!({
+                                "model": model,
+                                "messages": [{
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "Plain text multipart content"}]
+                                }]
+                            }))
+                            .unwrap();
+                        let chat_ctx = RequestContext::for_chat(
+                            Arc::new(chat_req),
+                            None,
+                            model.to_string(),
+                            test_components(),
+                        );
+                        assert!(
+                            plan_prepared_input(&chat_ctx)
+                                .expect("text-only plan succeeds")
+                                .is_none(),
+                            "multipart text-only chat must not create a prepared-input plan"
+                        );
+                    }
+                    let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                    ctx.input.model_id = model.to_string();
+                    stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect("plain-text request must select P/D without healthy encode");
+                    let selected = ctx.state.workers.as_ref().expect("selected workers");
+                    assert!(
+                        selected.encode_assignments().is_none(),
+                        "plain-text selection must carry no encode assignments"
+                    );
+                    assert_eq!(selected.prefill_worker().unwrap().url(), prefill_url);
+                    assert_eq!(selected.decode_worker().unwrap().url(), decode_url);
+
+                    // 2. Multimodal request must fail cleanly with 503.
+                    let mm_err = stage
+                        .admit_encode_prefill_decode_workers(
+                            model,
+                            PlacementInputs::default,
+                            None,
+                            &[vec![0x42]],
+                            EpdDemands {
+                                wire: None,
+                                encode: MediaDemands {
+                                    media_refs: false,
+                                    vision: true,
+                                    pipeline: PipelinePin::Any,
+                                    refs_stripped_decode: false,
+                                    hints: false,
+                                    detail: false,
+                                },
+                                decode_vision: false,
+                                image_fanout: false,
+                                partition: CachePartitionDemand::default(),
+                            },
+                            || {
+                                let mut stated = EncodeStated::default();
+                                stated.media.images = 1;
+                                stated
+                            },
+                        )
+                        .await
+                        .err()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "multimodal without healthy encode must fail \
+                                 (gc={grand_central}, runtime={runtime:?}, case={case:?})"
+                            )
+                        });
+                    assert_eq!(
+                        mm_err.status(),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "multimodal refusal must be 503 (gc={grand_central}, runtime={runtime:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Mixed-revision SGLang fleet with an available encoder `E_A` whose `D_A`
+    /// is `NotReady`, alongside an overload-vetoed `E_B` with healthy `P_B`/`D_B`
+    /// (`worker_overload_shed = false`):
+    /// - Classic placement merges `fallback_encode` alongside `available_encode`,
+    ///   serving both plain-text and multimodal requests (`degraded_mode == None`,
+    ///   `models[0].ready == true`).
+    /// - Grand Central (`Engine::encode_pair`) lifts encoders only when no
+    ///   capable encoder is open (`!side.encoders.any_open()`), so multimodal
+    ///   fails with `503` while plain-text succeeds on `(P_B, D_B)`, and
+    ///   readiness matches by reporting `degraded: text_only` and
+    ///   `models[0].reason == Some("no_compatible_epd_pipeline")`.
+    #[tokio::test]
+    async fn prepared_epd_mixed_encoder_union_readiness_matches_classic_and_grand_central() {
+        use llm_tokenizer::TokenizerRegistry;
+        use openai_protocol::worker::WorkerStatus;
+        use smg_grand_central::document::AppliedSpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            observability::inflight_tracker::InFlightRequestTracker,
+            routers::{
+                common::placement::tests::engine_on, grpc::common::stages::encode::test_capability,
+            },
+            server::health::{ProbeState, DEGRADED_MODE_TEXT_ONLY},
+        };
+
+        let model = "mixed-encoder-union-model";
+        let make_prepared = |port: u16, role: WorkerType, rev: &str, status: WorkerStatus| {
+            let mut cap = test_capability(role, 1);
+            cap.model_revision = rev.into();
+            cap.kv_backend = "mooncake".into();
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Sglang)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .status(status)
+                    .health_config(no_health_check())
+                    .label("supports_vision", "true")
+                    .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                    .label("sglang_prepared_key", rev)
+                    .label(
+                        "mm_processor",
+                        if role == WorkerType::Encode {
+                            "smg"
+                        } else {
+                            ""
+                        },
+                    )
+                    .label("mm_media_ref_schemes", "http,https,data")
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        // Revision A: available E_A + available P_A + NotReady D_A.
+        registry
+            .register(make_prepared(
+                8990,
+                WorkerType::Encode,
+                "rev-a",
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+        registry
+            .register(make_prepared(
+                8991,
+                WorkerType::Prefill,
+                "rev-a",
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+        registry
+            .register(make_prepared(
+                8992,
+                WorkerType::Decode,
+                "rev-a",
+                WorkerStatus::NotReady,
+            ))
+            .unwrap();
+        // Revision B: overload-vetoed E_B + available P_B + available D_B.
+        let e_b = make_prepared(8993, WorkerType::Encode, "rev-b", WorkerStatus::Ready);
+        e_b.set_overloaded(true);
+        registry.register(e_b).unwrap();
+        registry
+            .register(make_prepared(
+                8994,
+                WorkerType::Prefill,
+                "rev-b",
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+        registry
+            .register(make_prepared(
+                8995,
+                WorkerType::Decode,
+                "rev-b",
+                WorkerStatus::Ready,
+            ))
+            .unwrap();
+
+        let tokenizers = TokenizerRegistry::new();
+        for grand_central in [false, true] {
+            let mut router_config = RouterConfig {
+                mode: RoutingMode::EncodePrefillDecode {
+                    encode_urls: vec![],
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    encode_policy: None,
+                    prefill_policy: None,
+                    decode_policy: None,
+                },
+                policy: PolicyConfig::RoundRobin,
+                connection_mode: ConnectionMode::Grpc,
+                startup_worker_runtime_type: Some(RuntimeType::Sglang),
+                grand_central,
+                disable_tokenizer_autoload: true,
+                worker_overload_shed: false,
+                ..RouterConfig::default()
+            };
+            let policies = if grand_central {
+                let document = router_config
+                    .policy_document()
+                    .expect("epd policy document");
+                let reg = PolicyRegistry::for_engine(
+                    PolicyConfig::RoundRobin,
+                    RoutingKeyOverrideConfig::default(),
+                );
+                engine_on(
+                    &reg,
+                    AppliedSpec::validate(&document).expect("valid epd document"),
+                );
+                Arc::new(reg)
+            } else {
+                router_config.grand_central = false;
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin))
+            };
+
+            let probe = ProbeState::following(InFlightRequestTracker::new(), None, Some(&policies));
+            probe.recompute(&registry, &tokenizers, &router_config);
+            let snapshot = probe.readiness();
+            assert!(snapshot.workers_ready);
+
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::clone(&policies),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+
+            // Plain-text succeeds on (P_B, D_B) in both modes.
+            let mut text_ctx = prepared_ctx(Arc::clone(&registry), None);
+            text_ctx.input.model_id = model.to_string();
+            stage
+                .execute(&mut text_ctx)
+                .await
+                .expect("plain-text places on rev-b pair");
+            let text_sel = text_ctx.state.workers.as_ref().expect("selected pair");
+            assert_eq!(
+                text_sel.prefill_worker().unwrap().url(),
+                "grpc://127.0.0.1:8994"
+            );
+            assert_eq!(
+                text_sel.decode_worker().unwrap().url(),
+                "grpc://127.0.0.1:8995"
+            );
+
+            // Multimodal result matches readiness in each mode.
+            let mm_res = stage
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default,
+                    None,
+                    &[vec![0x42]],
+                    EpdDemands {
+                        wire: None,
+                        encode: MediaDemands {
+                            media_refs: false,
+                            vision: true,
+                            pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
+                            detail: false,
+                        },
+                        decode_vision: false,
+                        image_fanout: false,
+                        partition: CachePartitionDemand::default(),
+                    },
+                    || {
+                        let mut stated = EncodeStated::default();
+                        stated.media.images = 1;
+                        stated
+                    },
+                )
+                .await;
+
+            if grand_central {
+                assert_eq!(
+                    snapshot.degraded_mode,
+                    Some(DEGRADED_MODE_TEXT_ONLY),
+                    "Grand Central readiness must report text_only when E_A blocks encoder lift"
+                );
+                assert_eq!(
+                    snapshot.models[0].reason,
+                    Some("no_compatible_epd_pipeline")
+                );
+                assert_eq!(
+                    mm_res.err().map(|e| e.status()),
+                    Some(StatusCode::SERVICE_UNAVAILABLE),
+                    "Grand Central multimodal must refuse with 503"
+                );
+            } else {
+                assert_eq!(snapshot.degraded_mode, None);
+                assert!(snapshot.models[0].ready);
+                let ((assigned, p, d, _), _) = mm_res.expect("Classic multimodal serves via E_B");
+                assert_eq!(assigned[0].worker.url(), "grpc://127.0.0.1:8993");
+                assert_eq!(p.url(), "grpc://127.0.0.1:8994");
+                assert_eq!(d.url(), "grpc://127.0.0.1:8995");
+            }
         }
     }
 }
