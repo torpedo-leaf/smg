@@ -561,7 +561,8 @@ struct PolledChannelState {
     /// width that must be present before certifying without `authoritative_ranks`.
     required_ranks: Vec<i32>,
     /// Start instant of the latest zero-rank retraction poll so older answers
-    /// cannot restore stale width or rank IDs.
+    /// and delayed pushes cannot restore stale width, rank IDs, or retracted
+    /// rows.
     retracted_at: Option<Instant>,
     /// Start instant of the latest poll that invalidated retained row widths
     /// without restoring `authoritative_ranks`, blocking delayed pushes from
@@ -595,8 +596,35 @@ impl PolledChannelState {
             .is_some_and(|at| observed_at.is_none_or(|sample_at| sample_at < at))
     }
 
-    fn is_invalidated_at_or_before(&self, sample_at: Instant) -> bool {
-        self.require_row_width_match && self.invalidated_at.is_some_and(|at| sample_at <= at)
+    fn is_invalidated_before(&self, sample_at: Instant) -> bool {
+        self.require_row_width_match && self.invalidated_at.is_some_and(|at| sample_at < at)
+    }
+
+    fn rejects_pushed_sample(
+        &self,
+        dp_rank: i32,
+        stated_width: Option<usize>,
+        record_age: Duration,
+        sample_at: Instant,
+    ) -> bool {
+        self.is_retracted_before(sample_at)
+            || self.is_invalidated_before(sample_at)
+            || self.authoritative_ranks.as_ref().is_some_and(|(at, ids)| {
+                // Zero-age pushes omitting `dp_rank_count` bypass this check so
+                // older un-upgraded streams and paused-clock mock tests keep working.
+                sample_at < *at
+                    && (!ids.contains(&dp_rank)
+                        || stated_width.is_some_and(|count| count != ids.len()))
+                    && (!record_age.is_zero() || stated_width.is_some())
+            })
+    }
+
+    fn is_older_poll(&self, started_at: Instant) -> bool {
+        self.is_retracted_before(started_at)
+            || self
+                .polled_width
+                .is_some_and(|(_, prev_start, _)| started_at < prev_start)
+            || self.invalidated_at.is_some_and(|at| started_at < at)
     }
 
     /// Updates poll-channel state from `load` and reports whether previously
@@ -606,6 +634,7 @@ impl PolledChannelState {
         load: &WorkerLoadResponse,
         started_at: Instant,
         read_at: Instant,
+        pinned: bool,
     ) -> bool {
         if self.is_retracted_before(started_at) {
             return false;
@@ -641,6 +670,13 @@ impl PolledChannelState {
             .polled_width
             .is_some_and(|(prev_count, _, _)| prev_count != count);
         self.polled_width = Some((count, started_at, read_at.max(started_at)));
+        if pinned {
+            self.authoritative_ranks = None;
+            self.required_ranks.clear();
+            self.invalidated_at = None;
+            self.require_row_width_match = false;
+            return false;
+        }
         if width_changed {
             self.required_ranks.clear();
             self.require_row_width_match = true;
@@ -689,13 +725,14 @@ impl PolledChannelState {
                 invalidated_rows = true;
             }
         }
-        if invalidated_rows && self.require_row_width_match {
+        let invalidated = invalidated_rows && self.require_row_width_match;
+        if invalidated {
             self.invalidated_at = Some(
                 self.invalidated_at
                     .map_or(started_at, |prev| prev.max(started_at)),
             );
         }
-        invalidated_rows
+        invalidated
     }
 }
 
@@ -799,10 +836,9 @@ impl PushedFile {
         started_at: Instant,
         read_at: Instant,
     ) -> bool {
-        if self.pusher.dp_rank().is_some() {
-            return false;
-        }
-        let invalidated_rows = self.polled.observe(load, started_at, read_at);
+        let invalidated_rows =
+            self.polled
+                .observe(load, started_at, read_at, self.pusher.dp_rank().is_some());
         if self
             .pushed_width
             .is_some_and(|(_, push_at)| self.polled.is_retracted_before(push_at))
@@ -872,17 +908,17 @@ impl PushedFile {
             None => true,
         };
         let all_reported = self.samples.iter().all(|sample| !sample.unreported);
-        let row_widths_match = self.pusher.dp_rank().is_some()
-            || managed_width.is_some_and(|count| {
-                self.samples.iter().all(|sample| {
-                    let width_ok = if self.polled.require_row_width_match {
+        let row_widths_match = self.samples.iter().all(|sample| {
+            let width_ok = self.pusher.dp_rank().is_some()
+                || managed_width.is_some_and(|count| {
+                    if self.polled.require_row_width_match {
                         sample.observed_width == Some(count)
                     } else {
                         sample.observed_width.is_none_or(|w| w == count)
-                    };
-                    width_ok && !self.polled.is_retracted_before_sample(sample.observed_at)
-                })
-            });
+                    }
+                });
+            width_ok && !self.polled.is_retracted_before_sample(sample.observed_at)
+        });
         self.report.dp_rank_count_unverified =
             !(width_matches && ids_match && all_reported && row_widths_match);
     }
@@ -961,6 +997,8 @@ struct RankSample {
     observed_width: Option<usize>,
     /// Sample instant of the push or poll that last populated this row.
     observed_at: Option<Instant>,
+    /// Sample instant of the latest pushed record accepted for this row.
+    pushed_at: Option<Instant>,
 }
 
 impl RankSample {
@@ -977,6 +1015,7 @@ impl RankSample {
     fn polled(
         at: Instant,
         observed_at: Instant,
+        pushed_at: Option<Instant>,
         version: Option<(u64, u64)>,
         unreported: bool,
         observed_width: Option<usize>,
@@ -988,6 +1027,7 @@ impl RankSample {
             unreported,
             observed_width,
             observed_at: Some(observed_at),
+            pushed_at,
         }
     }
 
@@ -1394,6 +1434,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // so a push arriving within 20 ms after a poll starts is not outranked
         // by that delayed poll's start instant.
         let width_at = received_at.checked_sub(record_age).unwrap_or(received_at);
+        let stated_width = record.dp_rank_count().and_then(|n| usize::try_from(n).ok());
         let mut on_file = reports.get_mut(url).filter(|file| file.pushed_by(worker));
         if on_file.is_none() {
             // Streams can outlive removal or start before the old report's eviction.
@@ -1404,7 +1445,13 @@ impl<G: Generation> WorkerMonitor<G> {
             let pre_push_polled = {
                 let mut observations = self.polled_observations.lock();
                 if observations.get(url).is_some_and(|obs| {
-                    Arc::ptr_eq(&obs.worker, worker) && obs.polled.is_retracted_before(width_at)
+                    Arc::ptr_eq(&obs.worker, worker)
+                        && obs.polled.rejects_pushed_sample(
+                            dp_rank,
+                            stated_width,
+                            record_age,
+                            width_at,
+                        )
                 }) {
                     return;
                 }
@@ -1432,14 +1479,14 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = on_file else {
             return;
         };
-        if file.polled.is_retracted_before(width_at) {
+        if file
+            .polled
+            .rejects_pushed_sample(dp_rank, stated_width, record_age, width_at)
+        {
             return;
         }
-        let invalidated_sample = file.polled.is_invalidated_at_or_before(width_at);
-        if !invalidated_sample {
-            if let Some(count) = record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
-                file.observe_pushed_width(count, width_at);
-            }
+        if let Some(count) = stated_width {
+            file.observe_pushed_width(count, width_at);
         }
         let report = &mut file.report;
         // A partial push keeps omitted telemetry from the last report that
@@ -1461,10 +1508,9 @@ impl<G: Generation> WorkerMonitor<G> {
         {
             Ok(at)
                 if file.samples[at].keeps_rank(version, false)
-                    || (invalidated_sample
-                        && file.samples[at]
-                            .observed_at
-                            .is_some_and(|obs| width_at < obs)) =>
+                    || file.samples[at]
+                        .pushed_at
+                        .is_some_and(|prev| width_at < prev) =>
             {
                 return;
             }
@@ -1482,19 +1528,13 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         let unreported = record.dp_rank_count() == Some(0);
-        let observed_width = if invalidated_sample {
-            None
-        } else {
-            record
-                .dp_rank_count()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n > 0)
-        };
+        let observed_width = stated_width.filter(|&n| n > 0);
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], sampled_at, version);
             stated.unreported = unreported;
             stated.observed_width = observed_width;
             stated.observed_at = Some(width_at);
+            stated.pushed_at = Some(width_at);
         }
         report.sampled_at = Some(sampled_at);
         file.refresh_verification();
@@ -1624,25 +1664,33 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = file.filter(|_| load.ranks_are_dp_ranks()) else {
             return (Vec::new(), None);
         };
+        let older_poll = file.polled.is_older_poll(started_at);
         let invalidated_rows = file.observe_polled(load, started_at, read_at);
-        let poll_observed_at = read_at.max(started_at);
-        let poll_rows_untrusted = load.dp_rank_count_unverified
-            && usize::try_from(load.dp_rank_count).ok() == Some(load.loads.len());
-        let polled_row_width = (!load.dp_rank_count_unverified && load.dp_rank_count > 0)
-            .then(|| usize::try_from(load.dp_rank_count).ok())
-            .flatten();
+        let poll_observed_at = if older_poll {
+            started_at
+        } else {
+            read_at.max(started_at)
+        };
+        let polled_count = usize::try_from(load.dp_rank_count).ok();
+        let poll_rows_untrusted =
+            load.dp_rank_count_unverified && polled_count == Some(load.loads.len());
+        let polled_row_width =
+            (!older_poll && !load.dp_rank_count_unverified && load.dp_rank_count > 0)
+                .then_some(polled_count)
+                .flatten();
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
             let pushed = ranks.newer.contains(&row.dp_rank);
             let keep = stated.keeps_rank(version, pushed);
-            if !keep {
+            if !keep && !(older_poll && stated.observed_at.is_some_and(|at| at > started_at)) {
                 if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
                     row.clone_from(entry);
                     row.sampled_at = Some(read_at);
                     *stated = RankSample::polled(
                         read_at,
                         poll_observed_at,
+                        stated.pushed_at,
                         version,
                         poll_rows_untrusted,
                         polled_row_width,
@@ -1658,6 +1706,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 && stated
                     .observed_at
                     .is_none_or(|observed_at| observed_at <= started_at)
+                && polled_count.is_none_or(|count| stated.observed_width.is_none_or(|w| w == count))
             {
                 stated.observed_width = None;
             }
@@ -1856,8 +1905,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 read_at,
                 version,
             );
+            let pinned = worker.dp_rank().is_some();
             if file.is_none()
-                && worker.dp_rank().is_none()
                 && *worker.connection_mode() == ConnectionMode::Grpc
                 && PolledChannelState::accepts(load)
                 && self.load_state.is_current_incarnation(worker)
@@ -1869,10 +1918,10 @@ impl<G: Generation> WorkerMonitor<G> {
                         entry.worker = Arc::clone(worker);
                         entry.polled = PolledChannelState::default();
                     }
-                    entry.polled.observe(load, polled_at, read_at);
+                    entry.polled.observe(load, polled_at, read_at, pinned);
                 } else {
                     let mut polled = PolledChannelState::default();
-                    polled.observe(load, polled_at, read_at);
+                    polled.observe(load, polled_at, read_at, pinned);
                     observations.insert(
                         url.to_string(),
                         PolledObservation {

@@ -5568,6 +5568,179 @@ async fn polled_channel_state_guards_mixed_widths_contradicting_ids_and_retracti
         "delayed push from retired rank 1 predating the ID contradiction must not verify [1, 2]"
     );
 
+    // 2d. Once live ranks [0, 2] verify after a contradicting partial poll, a
+    // delayed push from absent retired rank 1 sampled before invalidation must
+    // be dropped before inserting its telemetry or tripping overload.
+    let w_swap_overload = Arc::new(
+        BasicWorkerBuilder::new("grpc://partial-swap-overload:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_swap_overload.set_status(WorkerStatus::Ready);
+    registry
+        .register(Arc::clone(&w_swap_overload) as Arc<dyn Worker>)
+        .unwrap();
+    let w_swap_overload_dyn = Arc::clone(&w_swap_overload) as Arc<dyn Worker>;
+    let mut overload_poll1 = vec![(Arc::clone(&w_swap_overload_dyn), Some(poll_of(2, &[0, 1])))];
+    monitor.reconcile_engine(&mut overload_poll1, t0);
+    let mut overload_poll2 = vec![(Arc::clone(&w_swap_overload_dyn), Some(poll_of(2, &[2])))];
+    monitor.reconcile_engine(&mut overload_poll2, t2);
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        0,
+        &PushedRecord::requests(0, 0).dp_rank_count(2),
+        t2 + Duration::from_millis(5),
+    );
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        2,
+        &PushedRecord::requests(0, 0).dp_rank_count(2),
+        t2 + Duration::from_millis(5),
+    );
+    let mut delayed_overload_push = PushedRecord::requests(0, 20).dp_rank_count(2);
+    delayed_overload_push.age = Duration::from_millis(80);
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        1,
+        &delayed_overload_push,
+        t2 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert!(
+        !w_swap_overload_dyn.is_overloaded(),
+        "delayed push from absent retired rank 1 must not trip overload"
+    );
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_swap_overload_dyn.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(2),
+        "dropping pre-invalidation delayed push from absent rank 1 must preserve verified [0, 2]"
+    );
+
+    // Complete poll counterpart: after complete poll [0, 2] clears invalidated_at
+    // and sets authoritative_ranks, delayed pushes from retired rank 1 or older
+    // delayed samples on rank 0 after width shrink (2 -> 1) must still be dropped.
+    let t2_complete = t2 + Duration::from_millis(20);
+    let mut complete_poll2 = vec![(Arc::clone(&w_swap_overload_dyn), Some(poll_of(2, &[0, 2])))];
+    monitor.reconcile_engine(&mut complete_poll2, t2_complete);
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        1,
+        &delayed_overload_push,
+        t2_complete + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert!(
+        !w_swap_overload_dyn.is_overloaded(),
+        "delayed push from absent retired rank 1 after complete poll [0, 2] must not trip overload"
+    );
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_swap_overload_dyn.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(2),
+        "complete poll [0, 2] must reject pre-poll delayed push from rank 1"
+    );
+
+    let t3 = t2 + Duration::from_millis(60);
+    let mut shrink_complete_poll = vec![(Arc::clone(&w_swap_overload_dyn), Some(poll_of(1, &[0])))];
+    monitor.reconcile_engine(&mut shrink_complete_poll, t3);
+    let mut delayed_width1_push = PushedRecord::requests(0, 20).dp_rank_count(1);
+    delayed_width1_push.age = Duration::from_millis(80);
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        0,
+        &delayed_width1_push,
+        t3 + Duration::from_millis(2),
+    );
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        0,
+        &delayed_overload_push,
+        t3 + Duration::from_millis(2),
+    );
+    assert!(
+        !w_swap_overload_dyn.is_overloaded(),
+        "delayed rank-0 pushes predating preserved pushed_at or shrink poll must not trip overload"
+    );
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        0,
+        &PushedRecord::requests(0, 0).dp_rank_count(1),
+        t3 + Duration::from_millis(5),
+    );
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        1,
+        &delayed_overload_push,
+        t3 + Duration::from_millis(10),
+    );
+    monitor.apply_pushed_load(
+        &w_swap_overload_dyn,
+        0,
+        &delayed_width1_push,
+        t3 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert!(
+        !w_swap_overload_dyn.is_overloaded(),
+        "delayed pre-shrink pushes on live or retired ranks must not trip overload"
+    );
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_swap_overload_dyn.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(1),
+        "complete shrink poll [0] must preserve verified width 1 against delayed rank 0/1 pushes"
+    );
+
+    // 2e. An older poll started at t1 (< t2) finishing after a newer partial poll
+    // at t2 invalidated rank 1 must not restore rank 1's observed_width or
+    // completion timestamp.
+    let w_older_poll = ready_grpc_worker("grpc://older-poll-restore:9000", "m");
+    registry.register(Arc::clone(&w_older_poll)).unwrap();
+    let mut older_poll_base = vec![(Arc::clone(&w_older_poll), Some(poll_of(2, &[0, 1])))];
+    monitor.reconcile_engine(&mut older_poll_base, t0);
+    monitor.apply_pushed_load(&w_older_poll, 1, &pushed(1).dp_rank_count(2), t1);
+    let mut newer_invalidating_poll = vec![(Arc::clone(&w_older_poll), Some(poll_of(2, &[2])))];
+    monitor.reconcile_engine(&mut newer_invalidating_poll, t2);
+    let mut late_older_poll = vec![(Arc::clone(&w_older_poll), Some(poll_of(2, &[0, 1])))];
+    monitor.reconcile_engine(&mut late_older_poll, t1);
+    monitor.apply_pushed_load(
+        &w_older_poll,
+        2,
+        &pushed(1).dp_rank_count(2),
+        t2 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_older_poll.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "older poll from t1 must not restore rank 1's invalidated width after t2"
+    );
+
     // 2c. Overlapping partial polls whose union exceeds the managed width must
     // retain every distinct rank ID from the latest poll rather than draining
     // ranks that the latest poll already named.
@@ -5758,6 +5931,60 @@ async fn polled_channel_state_guards_mixed_widths_contradicting_ids_and_retracti
         "in-flight delayed pre-retraction rank 5 must be removed by retraction t1 so rank 6 verifies"
     );
 
+    // 3e. Pinned gRPC workers (dp_rank = Some(0)) must also honor zero-rank
+    // retractions against delayed pushes sampled before retracted_at, both
+    // pre-push and on an existing file.
+    for (label, seed_before) in [
+        ("grpc://pinned-retract-pre:9000", false),
+        ("grpc://pinned-retract-file:9000", true),
+    ] {
+        let w_pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(label)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(0, 2)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        w_pinned.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w_pinned)).unwrap();
+        if seed_before {
+            monitor.apply_pushed_load(&w_pinned, 0, &pushed(1), t0);
+        }
+        let mut pinned_retract = vec![(Arc::clone(&w_pinned), Some(poll_of(0, &[])))];
+        monitor.reconcile_engine(&mut pinned_retract, t1);
+        let mut delayed_pinned = pushed(2);
+        delayed_pinned.age = Duration::from_millis(80);
+        monitor.apply_pushed_load(
+            &w_pinned,
+            0,
+            &delayed_pinned,
+            t1 + Duration::from_millis(10),
+        );
+        monitor.flush_pushed();
+        assert!(
+            monitor
+                .load_state
+                .snapshot()
+                .get(w_pinned.url())
+                .is_none_or(|load| load.verified_dp_rank_count().is_none()),
+            "delayed pre-retraction push must not republish or verify pinned worker {label}"
+        );
+        monitor.apply_pushed_load(&w_pinned, 0, &pushed(3), t2);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .get(w_pinned.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(1),
+            "post-retraction push on pinned worker {label} must verify cleanly"
+        );
+    }
+
     // 4. A partial-poll width change (`3 -> 2`) without cached `authoritative_ranks`
     // must require every row to observe the new width, rejecting an older row whose
     // `observed_width` is `None`.
@@ -5796,5 +6023,74 @@ async fn polled_channel_state_guards_mixed_widths_contradicting_ids_and_retracti
             .verified_dp_rank_count(),
         Some(2),
         "refreshing row 0 at width 2 must certify the shrunk file"
+    );
+
+    // 4b. Complete poll shrinking width (2 -> 1) when retained rank 0 survives
+    // via a newer policy generation must keep rank 0's explicit Some(2) width
+    // rather than erasing it to None and certifying under width 1.
+    struct FixedVersionConsumer(AtomicU64);
+    impl OverloadWriter for FixedVersionConsumer {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, self.0.load(Ordering::Relaxed)))
+        }
+        fn write(
+            &self,
+            _worker: &Arc<dyn Worker>,
+            _overloaded: bool,
+            _version: (u64, u64),
+        ) -> bool {
+            false
+        }
+    }
+    impl LoadConsumer for FixedVersionConsumer {
+        fn needs_loads(&self) -> bool {
+            false
+        }
+        fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+    let gen_registry = Arc::new(WorkerRegistry::new());
+    let gen_consumer = Arc::new(FixedVersionConsumer(AtomicU64::new(2)));
+    let gen_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&gen_registry),
+        gen_consumer,
+        5,
+        false,
+        false,
+    ));
+    let w_shrink_gen = ready_grpc_worker("grpc://shrink-gen:9000", "m");
+    gen_registry.register(Arc::clone(&w_shrink_gen)).unwrap();
+    gen_monitor.apply_pushed_load(&w_shrink_gen, 0, &pushed(1).dp_rank_count(2), t1);
+    let mut complete_shrink = vec![(Arc::clone(&w_shrink_gen), Some(poll_of(1, &[0])))];
+    gen_monitor.reconcile_poll(&mut complete_shrink, t2, Some((1, 1)));
+    gen_monitor.flush_pushed();
+    assert_eq!(
+        gen_monitor
+            .load_state
+            .snapshot()
+            .get(w_shrink_gen.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "retained rank 0 with explicit width 2 must not verify under complete width-1 poll"
+    );
+    gen_monitor.apply_pushed_load(
+        &w_shrink_gen,
+        0,
+        &pushed(2).dp_rank_count(1),
+        t2 + Duration::from_millis(5),
+    );
+    gen_monitor.flush_pushed();
+    assert_eq!(
+        gen_monitor
+            .load_state
+            .snapshot()
+            .get(w_shrink_gen.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(1),
+        "refreshing rank 0 at width 1 must certify the shrunk file"
     );
 }
