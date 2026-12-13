@@ -5083,6 +5083,162 @@ async fn pushed_file_guards_rank_ids_sample_order_delayed_polls_and_placeholders
         "delayed width-1 push inside transit window after verified 2-rank poll must stay unverified"
     );
 
+    // 3c. Verified 2-rank poll finishing BEFORE the worker's first push must
+    // retain poll width/rank IDs for that incarnation without seeding
+    // `pushed_reports` prematurely, so a delayed width-1 first push 5 ms later
+    // stays unverified until both ranks report width 2.
+    let w_poll_first = ready_worker("grpc://poll-first:9000", "m");
+    registry.register(Arc::clone(&w_poll_first)).unwrap();
+    let poll_first = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut poll_first_engine = vec![(Arc::clone(&w_poll_first), Some(poll_first))];
+    monitor.reconcile_engine(&mut poll_first_engine, t1);
+    assert!(
+        !monitor
+            .pushed_reports
+            .lock()
+            .contains_key(w_poll_first.url()),
+        "poll-only worker must not create a pushed_reports entry before pushing"
+    );
+    monitor.apply_pushed_load(
+        &w_poll_first,
+        0,
+        &pushed(1).dp_rank_count(1),
+        t1 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_poll_first.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "delayed width-1 first push after verified 2-rank poll must stay unverified"
+    );
+    monitor.apply_pushed_load(&w_poll_first, 0, &pushed(1).dp_rank_count(2), t2);
+    monitor.apply_pushed_load(&w_poll_first, 1, &pushed(1).dp_rank_count(2), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_poll_first.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(2),
+        "subsequent width-2 pushes for both ranks must verify cleanly"
+    );
+
+    // 3d. Pre-push poll also retains authoritative rank IDs (rejecting [0, 2]
+    // against [0, 1]), and evicting a poll-only worker drops its retained
+    // observation so a replacement at the same URL is not fenced by it.
+    let w_poll_first_ids = ready_worker("grpc://poll-first-ids:9000", "m");
+    registry.register(Arc::clone(&w_poll_first_ids)).unwrap();
+    let poll_first_ids = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut poll_ids_engine = vec![(Arc::clone(&w_poll_first_ids), Some(poll_first_ids))];
+    monitor.reconcile_engine(&mut poll_ids_engine, t1);
+    monitor.apply_pushed_load(&w_poll_first_ids, 0, &pushed(1).dp_rank_count(2), t2);
+    monitor.apply_pushed_load(&w_poll_first_ids, 2, &pushed(1).dp_rank_count(2), t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_poll_first_ids.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        None,
+        "pre-push poll rank IDs [0, 1] must reject pushed [0, 2]"
+    );
+
+    let w_poll_evict = ready_worker("grpc://poll-evict:9000", "m");
+    let poll_evict_id = registry.register(Arc::clone(&w_poll_evict)).unwrap();
+    let poll_evict = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut poll_evict_engine = vec![(Arc::clone(&w_poll_evict), Some(poll_evict))];
+    monitor.reconcile_engine(&mut poll_evict_engine, t1);
+    assert!(
+        monitor
+            .polled_observations
+            .lock()
+            .contains_key(w_poll_evict.url()),
+        "verified pre-push poll must record an observation for the poll-only worker"
+    );
+    w_poll_evict.set_status(WorkerStatus::NotReady);
+    monitor.evict_worker_loads(&w_poll_evict);
+    assert!(
+        !monitor
+            .polled_observations
+            .lock()
+            .contains_key(w_poll_evict.url()),
+        "evicting a poll-only worker must drop its retained poll observation"
+    );
+    let w_poll_replacement = ready_worker("grpc://poll-evict:9000", "m");
+    assert!(registry.replace(&poll_evict_id, Arc::clone(&w_poll_replacement)));
+    w_poll_replacement.set_status(WorkerStatus::Ready);
+    monitor.apply_pushed_load(
+        &w_poll_replacement,
+        0,
+        &pushed(1).dp_rank_count(1),
+        t1 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(w_poll_replacement.url())
+            .unwrap()
+            .verified_dp_rank_count(),
+        Some(1),
+        "evicting a polled-only worker must clear its observation for replacement workers"
+    );
+
     // 4. Placeholder sentinel (`dp_rank_count == Some(0)`) on a real protobuf
     // `EngineLoad` keeps the pushed file unverified until the rank pushes a
     // real snapshot (`dp_rank_count == Some(2)`).

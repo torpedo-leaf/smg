@@ -546,6 +546,67 @@ pub trait LoadConsumer: Send + Sync {
     }
 }
 
+/// Poll-channel width and authoritative rank-ID state shared between
+/// [`PushedFile`] and pre-push worker observations so delayed first pushes
+/// honor verified polls that completed before any push arrived.
+#[derive(Default)]
+struct PolledChannelState {
+    /// Latest verified managed rank width observed from a poll:
+    /// `(count, started_at, effective_end)`, ordered by `started_at`.
+    polled_width: Option<(usize, Instant, Instant)>,
+    /// Latest complete verified rank-ID set observed from a poll, ordered by
+    /// `started_at`.
+    authoritative_ranks: Option<(Instant, Vec<i32>)>,
+    /// Set when a newer poll changes managed width and invalidates
+    /// `authoritative_ranks`, requiring every retained row to have been
+    /// observed under the new width until a complete verified poll restores
+    /// `authoritative_ranks`.
+    require_row_width_match: bool,
+}
+
+impl PolledChannelState {
+    fn accepts(load: &WorkerLoadResponse) -> bool {
+        !load.dp_rank_count_unverified && load.dp_rank_count > 0 && load.ranks_are_dp_ranks()
+    }
+
+    fn observe(&mut self, load: &WorkerLoadResponse, started_at: Instant, read_at: Instant) {
+        if !Self::accepts(load) {
+            return;
+        }
+        if let Ok(count) = usize::try_from(load.dp_rank_count) {
+            if self
+                .polled_width
+                .is_none_or(|(_, prev_start, _)| started_at >= prev_start)
+            {
+                self.polled_width = Some((count, started_at, read_at.max(started_at)));
+                if self
+                    .authoritative_ranks
+                    .as_ref()
+                    .is_some_and(|(_, ids)| ids.len() != count)
+                {
+                    self.authoritative_ranks = None;
+                    self.require_row_width_match = true;
+                }
+            }
+        }
+        let not_older_than_width = self
+            .polled_width
+            .is_none_or(|(_, prev_start, _)| started_at >= prev_start);
+        if load.verified_dp_rank_count().is_some()
+            && not_older_than_width
+            && self
+                .authoritative_ranks
+                .as_ref()
+                .is_none_or(|(prev, _)| started_at >= *prev)
+        {
+            let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
+            ids.sort_unstable();
+            self.authoritative_ranks = Some((started_at, ids));
+            self.require_row_width_match = false;
+        }
+    }
+}
+
 /// A worker's pushed report on file, with the incarnation whose record
 /// started it. A reset holds the report to that worker: one that left, was
 /// replaced or left `Ready` while registry events were lost is evicted
@@ -565,17 +626,9 @@ struct PushedFile {
     /// Latest live managed rank width stated by a pushed record, ordered by
     /// `received_at - record.age()`.
     pushed_width: Option<(usize, Instant)>,
-    /// Latest verified managed rank width observed from a poll:
-    /// `(count, started_at, effective_end)`, ordered by `started_at`.
-    polled_width: Option<(usize, Instant, Instant)>,
-    /// Latest complete verified rank-ID set observed from a poll, ordered by
-    /// `started_at`.
-    authoritative_ranks: Option<(Instant, Vec<i32>)>,
-    /// Set when a newer poll changes managed width and invalidates
-    /// `authoritative_ranks`, requiring every retained row to have been
-    /// observed under the new width until a complete verified poll restores
-    /// `authoritative_ranks`.
-    require_row_width_match: bool,
+    /// Poll-channel width and authoritative rank-ID state retained across
+    /// verified polls for this worker incarnation.
+    polled: PolledChannelState,
     /// A record came while the pusher was not `Ready`: its rank is on file
     /// and its engine series is held. The file stays in the flush's queue
     /// until a flush finds the pusher `Ready`: that one writes every
@@ -627,9 +680,7 @@ impl PushedFile {
             samples: Vec::new(),
             initial_managed_ranks,
             pushed_width: None,
-            polled_width: None,
-            authoritative_ranks: None,
-            require_row_width_match: false,
+            polled: PolledChannelState::default(),
             series_held: false,
             queued: false,
         }
@@ -650,44 +701,10 @@ impl PushedFile {
     /// Records managed rank width and rank IDs from a verified poll whose
     /// request began at `started_at` and completed at `read_at`.
     fn observe_polled(&mut self, load: &WorkerLoadResponse, started_at: Instant, read_at: Instant) {
-        if self.pusher.dp_rank().is_some()
-            || load.dp_rank_count_unverified
-            || load.dp_rank_count <= 0
-            || !load.ranks_are_dp_ranks()
-        {
+        if self.pusher.dp_rank().is_some() {
             return;
         }
-        if let Ok(count) = usize::try_from(load.dp_rank_count) {
-            if self
-                .polled_width
-                .is_none_or(|(_, prev_start, _)| started_at >= prev_start)
-            {
-                self.polled_width = Some((count, started_at, read_at.max(started_at)));
-                if self
-                    .authoritative_ranks
-                    .as_ref()
-                    .is_some_and(|(_, ids)| ids.len() != count)
-                {
-                    self.authoritative_ranks = None;
-                    self.require_row_width_match = true;
-                }
-            }
-        }
-        let not_older_than_width = self
-            .polled_width
-            .is_none_or(|(_, prev_start, _)| started_at >= prev_start);
-        if load.verified_dp_rank_count().is_some()
-            && not_older_than_width
-            && self
-                .authoritative_ranks
-                .as_ref()
-                .is_none_or(|(prev, _)| started_at >= *prev)
-        {
-            let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
-            ids.sort_unstable();
-            self.authoritative_ranks = Some((started_at, ids));
-            self.require_row_width_match = false;
-        }
+        self.polled.observe(load, started_at, read_at);
     }
 
     /// Resolves the managed rank width and optional authoritative rank IDs
@@ -700,10 +717,11 @@ impl PushedFile {
             return (Some(1), None);
         }
         let auth_ids = self
+            .polled
             .authoritative_ranks
             .as_ref()
             .map(|(_, ids)| ids.as_slice());
-        match (self.pushed_width, self.polled_width) {
+        match (self.pushed_width, self.polled.polled_width) {
             (None, None) => (self.initial_managed_ranks, None),
             (Some((w_push, _)), None) => (Some(w_push), None),
             (None, Some((w_poll, _, _))) => (Some(w_poll), auth_ids),
@@ -741,7 +759,7 @@ impl PushedFile {
             || auth_ids.is_some()
             || managed_width.is_some_and(|count| {
                 self.samples.iter().all(|sample| {
-                    if self.require_row_width_match {
+                    if self.polled.require_row_width_match {
                         sample.observed_width == Some(count)
                     } else {
                         sample.observed_width.is_none_or(|w| w == count)
@@ -993,6 +1011,9 @@ pub struct WorkerMonitor<G> {
     /// answer: the lock rule of [`LoadSink`]. Each report stands with the
     /// incarnation that started it ([`PushedFile`]).
     pushed_reports: Mutex<FxHashMap<String, PushedFile>>,
+    /// Poll-channel width and rank-ID observations for workers polled before
+    /// pushing any record, keyed by worker URL and fenced by worker `Arc`.
+    polled_observations: Mutex<FxHashMap<String, PolledObservation>>,
     /// The workers whose report changed since the last coalesced publish,
     /// each the incarnation that pushed, for the publish fence. A file's
     /// mark keeps its pusher here once a window, so a record hashes no URL
@@ -1005,6 +1026,13 @@ pub struct WorkerMonitor<G> {
     poll_counts: Arc<PollCounts>,
     /// The sink [`Self::new`] built, to judge a poll while its rows are known.
     classic: Option<Arc<ClassicLoadSink<G>>>,
+}
+
+/// Verified poll width and rank-ID state retained before a worker pushes its
+/// first record, fenced to a single worker incarnation.
+struct PolledObservation {
+    worker: Arc<dyn Worker>,
+    polled: PolledChannelState,
 }
 
 /// A worker's published copy of its pushed report, with the worker it came
@@ -1152,6 +1180,7 @@ impl<G: Generation> WorkerMonitor<G> {
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
             pushed_reports: Mutex::new(FxHashMap::default()),
+            polled_observations: Mutex::new(FxHashMap::default()),
             pending_pushed: Mutex::new(Vec::new()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
@@ -1247,7 +1276,12 @@ impl<G: Generation> WorkerMonitor<G> {
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
-            let started = PushedFile::started_by(worker);
+            let mut started = PushedFile::started_by(worker);
+            if let Some(obs) = self.polled_observations.lock().remove(url) {
+                if Arc::ptr_eq(&obs.worker, worker) {
+                    started.polled = obs.polled;
+                }
+            }
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -1657,6 +1691,26 @@ impl<G: Generation> WorkerMonitor<G> {
                 read_at,
                 version,
             );
+            if file.is_none()
+                && worker.dp_rank().is_none()
+                && self.load_state.is_current_incarnation(worker)
+                && PolledChannelState::accepts(load)
+            {
+                let mut observations = self.polled_observations.lock();
+                let entry = observations
+                    .entry(worker.url().to_string())
+                    .or_insert_with(|| PolledObservation {
+                        worker: Arc::clone(worker),
+                        polled: PolledChannelState::default(),
+                    });
+                if !Arc::ptr_eq(&entry.worker, worker) {
+                    *entry = PolledObservation {
+                        worker: Arc::clone(worker),
+                        polled: PolledChannelState::default(),
+                    };
+                }
+                entry.polled.observe(load, polled_at, read_at);
+            }
             if load.loads.is_empty() {
                 continue;
             }
@@ -2056,6 +2110,7 @@ impl<G: Generation> WorkerMonitor<G> {
         for pusher in &pushers {
             self.evict_worker_loads(pusher);
         }
+        self.polled_observations.lock().clear();
         self.stop_all_groups();
     }
 
@@ -2222,6 +2277,9 @@ impl<G: Generation> WorkerMonitor<G> {
         for pusher in &lost {
             self.evict_worker_loads(pusher);
         }
+        self.polled_observations
+            .lock()
+            .retain(|_, obs| self.load_state.is_current_incarnation(&obs.worker));
     }
 
     /// Evict a single worker's cached loads. Used by the event loop on
@@ -2272,6 +2330,13 @@ impl<G: Generation> WorkerMonitor<G> {
                         .lock()
                         .retain(|queued| !Arc::ptr_eq(queued, worker));
                 }
+            }
+            let mut observations = self.polled_observations.lock();
+            if observations
+                .get(url)
+                .is_some_and(|obs| Arc::ptr_eq(&obs.worker, worker))
+            {
+                observations.remove(url);
             }
         }
         self.load_state.enqueue_eviction(Arc::clone(worker));
