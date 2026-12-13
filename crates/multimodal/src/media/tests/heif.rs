@@ -1587,9 +1587,19 @@ async fn heif_fetch_file_charges_retained_input_separately_from_peak() {
 
 #[cfg(feature = "heif")]
 fn build_derived_alpha_avif(wrap_primary_in_grid: bool) -> Vec<u8> {
-    // Valid AV1 frame payloads embedded in SAMPLE_AVIF_GRID (64x64/512x512) and SAMPLE_AVIF_MONOCHROME.
-    let color_obus = &SAMPLE_AVIF_GRID_64X64_512X512_TILE[369..];
-    let mono_obus = &SAMPLE_AVIF_MONOCHROME[SAMPLE_AVIF_MONOCHROME.len() - 29..];
+    // Minimal AV1 keyframe payloads matching each item's `ispe` and color format (`64x64` YCbCr
+    // 4:2:0 primary + `512x512` monochrome alpha tile) so codec-enabled runs also verify decode.
+    const COLOR_64X64_420_OBUS: &[u8] = &[
+        0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF, 0x9B, 0x5F, 0x30, 0x08, 0x32,
+        0x0D, 0x10, 0x00, 0xF8, 0x00, 0x00, 0x02, 0xC0, 0x00, 0x00, 0x0A, 0x01, 0xB7, 0x80,
+    ];
+    const MONO_512X512_OBUS: &[u8] = &[
+        0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x0C, 0x47, 0xFF, 0xFE, 0xED, 0x7C, 0xD1, 0x32,
+        0x12, 0x10, 0x00, 0x9E, 0x00, 0x00, 0x02, 0xC0, 0x08, 0x12, 0x71, 0x5C, 0x5D, 0x04, 0xFB,
+        0x27, 0xDF, 0x55, 0xD8,
+    ];
+    let color_obus = COLOR_64X64_420_OBUS;
+    let mono_obus = MONO_512X512_OBUS;
 
     let mut ftyp = Vec::new();
     ftyp.extend_from_slice(b"avif\0\0\0\0avifmif1miaf");
@@ -1609,7 +1619,7 @@ fn build_derived_alpha_avif(wrap_primary_in_grid: bool) -> Vec<u8> {
     ispe_64[0..4].copy_from_slice(&64u32.to_be_bytes());
     ispe_64[4..8].copy_from_slice(&64u32.to_be_bytes());
     let ispe_64_box = full_box(*b"ispe", 0, [0; 3], &ispe_64); // prop 2
-    let av1c_420_box = isobmff_box(*b"av1C", &[0x81, 0x01, 0x0C, 0x00]); // prop 3
+    let av1c_420_box = isobmff_box(*b"av1C", &[0x81, 0x00, 0x0C, 0x00]); // prop 3
     let pixi_3_box = full_box(*b"pixi", 0, [0; 3], &[3, 8, 8, 8]); // prop 4
     let auxc_box = full_box(
         *b"auxC",
@@ -1813,7 +1823,7 @@ fn build_many_item_grid_avif(extra_items: usize) -> Vec<u8> {
 #[cfg(feature = "heif")]
 #[test]
 fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     let (_, has_av1) = available_codecs();
     assert_eq!(
@@ -1919,9 +1929,11 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
         scratch > 0,
         "24 extra infe items must spill to pre-reserved heap scratch"
     );
-    let pre_only = AtomicUsize::new(0);
+    let rejected_charges = Mutex::new(Vec::new());
     let reject_before_scratch = |additional: usize| {
-        let total = pre_only.fetch_add(additional, Ordering::Relaxed) + additional;
+        let mut log = rejected_charges.lock().unwrap();
+        let total = log.iter().sum::<usize>().saturating_add(additional);
+        log.push(additional);
         if total < many_item_grid.len() + scratch {
             Ok(())
         } else {
@@ -1940,10 +1952,32 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
         "expected InputBudgetExhausted, got {err:?}"
     );
     assert_eq!(
-        record_header_reservation(&many_item_grid, None, "24-item grid total admission"),
-        heif::read_header_info(&many_item_grid)
-            .expect("many-item grid header")
-            .peak_decode_bytes
+        *rejected_charges.lock().unwrap(),
+        [many_item_grid.len() + scratch],
+        "sole reservation before rejection must be container + derived metadata scratch"
+    );
+    let accepted_charges = Mutex::new(Vec::new());
+    let record_accept = |additional: usize| {
+        accepted_charges.lock().unwrap().push(additional);
+        Ok(())
+    };
+    read_image_header(
+        &many_item_grid,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        Some(&record_accept),
+    )
+    .expect("unconstrained 24-item grid header admission must succeed");
+    let expected_peak = heif::read_header_info(&many_item_grid)
+        .expect("many-item grid header")
+        .peak_decode_bytes;
+    assert_eq!(
+        *accepted_charges.lock().unwrap(),
+        [
+            many_item_grid.len() + scratch,
+            expected_peak - (many_item_grid.len() + scratch),
+        ],
+        "first charge must equal container + scratch, followed by remaining peak budget"
     );
 }
 
@@ -1952,6 +1986,7 @@ fn heif_grid_accounts_for_tile_geometry_and_decodes_within_budget() {
 fn heif_derived_alpha_adds_live_primary_planes() {
     use libheif_rs::{Chroma, ColorSpace};
 
+    let (_, has_av1) = available_codecs();
     // Standalone 512x512 monochrome alpha tile decode peak (inside the 64x64 alpha grid).
     let alpha_tile_layout = heif::HeifPeakLayout {
         primary: heif::HeifItemLayout {
@@ -1999,6 +2034,14 @@ fn heif_derived_alpha_adds_live_primary_planes() {
         expected_primary_retained + standalone_alpha_grid_peak,
         "root derived alpha must add retained 64x64 4:2:0 primary planes alongside alpha grid"
     );
+    if has_av1 {
+        let mut exact_limits = image::Limits::default();
+        exact_limits.max_alloc = Some(root_est.peak_bytes() as u64);
+        let decoded = heif::decode_into_pool_with_limits(&root_container, exact_limits)
+            .expect("root derived alpha grid must decode at exact modeled peak budget");
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
+        assert_eq!(decoded.color(), image::ColorType::Rgba8);
+    }
 
     // Child 64x64 4:2:0 with derived grid alpha nested inside an outer 64x64 1x1 `grid`.
     let child_container = build_derived_alpha_avif(true);
@@ -2011,6 +2054,34 @@ fn heif_derived_alpha_adds_live_primary_planes() {
         outer_grid_canvas + expected_primary_retained + standalone_alpha_grid_peak,
         "child derived alpha must add its retained 64x64 4:2:0 planes inside parent grid estimate"
     );
+    if has_av1 {
+        let mut exact_limits = image::Limits::default();
+        exact_limits.max_alloc = Some(child_est.peak_bytes() as u64);
+        let decoded = heif::decode_into_pool_with_limits(&child_container, exact_limits)
+            .expect("nested child derived alpha grid must decode at exact modeled peak budget");
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
+        assert_eq!(decoded.color(), image::ColorType::Rgba8);
+    }
+}
+
+#[cfg(feature = "heif")]
+#[test]
+fn heif_short_meta_box_returns_typed_error_with_reservation() {
+    let ftyp = isobmff_box(*b"ftyp", b"heic\0\0\0\0heicmiaf");
+    for short_meta in [isobmff_box(*b"meta", &[]), isobmff_box(*b"meta", &[0, 0])] {
+        let mut container = ftyp.clone();
+        container.extend_from_slice(&short_meta);
+        assert_eq!(heif::derived_scratch_bytes(&container), 0);
+        let reserve = |_: usize| Ok(());
+        let err = read_image_header(
+            &container,
+            None,
+            TransparencyPolicy::KeepAlpha,
+            Some(&reserve),
+        )
+        .expect_err("short meta box must return typed decoding error instead of panicking");
+        assert_client_image_error(err, "short meta box");
+    }
 }
 
 #[cfg(not(feature = "heif"))]

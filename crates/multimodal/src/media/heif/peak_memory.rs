@@ -76,8 +76,9 @@ pub(in super::super) struct HeifPeakEstimate {
     /// capacity (`pooled_destination_charge`) + `coded_item_bytes`, since `HeifContext` stays
     /// alive until `img` is dropped.
     pub(in super::super) copy_phase_bytes: usize,
-    /// Minimum `SecurityLimits::max_image_size_pixels` cap needed for `LibHeif::decode` to admit
-    /// every distinct tile/item while staying bounded by `pixel_decode_bytes`.
+    /// `SecurityLimits::max_image_size_pixels` cap for `LibHeif::decode`: the larger of
+    /// `pixel_decode_bytes` (each decoded pixel takes at least one tracked byte) and the total
+    /// distinct coded pixels of derived tiles/items, so every distinct tile is admitted.
     pub(in super::super) max_image_size_pixels: u64,
 }
 
@@ -631,7 +632,7 @@ fn meta_children_slice(bytes: &[u8]) -> Option<&[u8]> {
     while let Some((box_type, payload, rest)) = next_isobmff_box(cursor) {
         if box_type == *b"meta" {
             // `meta` is a `FullBox` (version 0 + 3-byte flags).
-            return (payload.len() >= 4 && payload[0] == 0).then_some(&payload[4..]);
+            return (payload.len() >= 4 && payload[0] == 0).then(|| &payload[4..]);
         }
         cursor = rest;
     }
