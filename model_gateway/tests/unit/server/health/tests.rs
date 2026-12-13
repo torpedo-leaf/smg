@@ -2028,6 +2028,41 @@ fn prepared_vision_worker(
     )
 }
 
+fn prepared_encoder_with_labels(
+    url: &str,
+    rev: &str,
+    supports_vision: &str,
+    mm_processor: Option<&str>,
+) -> Arc<dyn Worker> {
+    use openai_protocol::worker::RuntimeType;
+
+    let mut cap = test_capability(WorkerType::Encode, 1);
+    cap.version = prepared_input::VERSION;
+    cap.kv_backend = "mooncake".into();
+    cap.model_revision = rev.into();
+    let builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(PREPARED_MODEL))
+        .worker_type(WorkerType::Encode)
+        .runtime_type(RuntimeType::Sglang)
+        .connection_mode(ConnectionMode::Grpc)
+        .status(WorkerStatus::Ready)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .label("supports_vision", supports_vision)
+        .label(
+            prepared_input::CAPABILITY_LABEL,
+            serde_json::to_string(&cap).unwrap(),
+        )
+        .label(prepared_input::PAIRING_KEY_LABEL, rev);
+    let builder = match mm_processor {
+        Some(proc) => builder.label("mm_processor", proc),
+        None => builder,
+    };
+    Arc::new(builder.build())
+}
+
 use crate::routers::grpc::common::stages::{WorkerSelectionMode, WorkerSelectionStage};
 
 fn epd_probe_and_stage(
@@ -2351,33 +2386,6 @@ async fn prepared_epd_unsupported_encoder_version_does_not_block_grand_central_f
         ..prepared_config()
     };
     let (classic_state, classic_stage) = epd_probe_and_stage(&registry, &classic_config, None);
-    let make_incomplete_encoder = |url: &str, supports_vision: &str, mm_processor: Option<&str>| {
-        let mut cap = test_capability(WorkerType::Encode, 1);
-        cap.version = prepared_input::VERSION;
-        cap.kv_backend = "mooncake".into();
-        cap.model_revision = "key-v1".into();
-        let builder = BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(PREPARED_MODEL))
-            .worker_type(WorkerType::Encode)
-            .runtime_type(RuntimeType::Sglang)
-            .connection_mode(ConnectionMode::Grpc)
-            .status(WorkerStatus::Ready)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .label("supports_vision", supports_vision)
-            .label(
-                prepared_input::CAPABILITY_LABEL,
-                serde_json::to_string(&cap).unwrap(),
-            )
-            .label(prepared_input::PAIRING_KEY_LABEL, "key-v1");
-        let builder = match mm_processor {
-            Some(proc) => builder.label("mm_processor", proc),
-            None => builder,
-        };
-        Arc::new(builder.build()) as Arc<dyn Worker>
-    };
     let incomplete_specs = [
         ("grpc://127.0.0.1:9685", "true", None),
         ("grpc://127.0.0.1:9686", "false", Some("smg")),
@@ -2386,7 +2394,12 @@ async fn prepared_epd_unsupported_encoder_version_does_not_block_grand_central_f
     registry.set_overload_shed(false);
     for (url, supports_vision, mm_processor) in incomplete_specs {
         let enc_id = registry
-            .register(make_incomplete_encoder(url, supports_vision, mm_processor))
+            .register(prepared_encoder_with_labels(
+                url,
+                "key-v1",
+                supports_vision,
+                mm_processor,
+            ))
             .unwrap();
         for (state, stage, cfg) in [
             (&gc_state, &gc_stage, &gc_config),
@@ -2427,7 +2440,7 @@ async fn prepared_epd_unsupported_encoder_version_does_not_block_grand_central_f
     );
 
     for (url, supports_vision, mm_processor) in incomplete_specs {
-        let enc = make_incomplete_encoder(url, supports_vision, mm_processor);
+        let enc = prepared_encoder_with_labels(url, "key-v1", supports_vision, mm_processor);
         let enc_id = registry.register(Arc::clone(&enc)).unwrap();
         for overloaded in [true, false] {
             enc.set_overloaded(overloaded);
@@ -2452,6 +2465,695 @@ async fn prepared_epd_unsupported_encoder_version_does_not_block_grand_central_f
             }
         }
         registry.remove(&enc_id);
+    }
+}
+
+/// Grand Central evaluates decode candidates across both placement attempts:
+/// - With shedding off, revision A (`e_a`, `p_a`, `Wedged` `d_a`) and revision B
+///   (no prefill, available `d_b`, overloaded capable `e_b_good`, Ready
+///   `e_b_no_refs` missing `mm_processor`), Grand Central retains `d_b` on both
+///   attempts, refusing to lift `d_a` for images or text (`503`).
+/// - Removing `e_b_good` keeps `d_b` on attempt 1 (via `e_b_no_refs`) but drops
+///   `d_b` from `eligible` on attempt 2, lifting `d_a` (`200` full EPD).
+#[tokio::test]
+async fn prepared_epd_grand_central_evaluates_decode_candidates_across_both_attempts() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    let make = |url, role, rev| {
+        prepared_vision_worker(
+            url,
+            role,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+            rev,
+            WorkerStatus::Ready,
+        )
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(make("grpc://127.0.0.1:9690", WorkerType::Encode, "rev-a"))
+        .unwrap();
+    registry
+        .register(make("grpc://127.0.0.1:9691", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    let d_a = make("grpc://127.0.0.1:9692", WorkerType::Decode, "rev-a");
+    d_a.set_stall(Some(StallReason::Wedged));
+    registry.register(d_a).unwrap();
+
+    registry
+        .register(make("grpc://127.0.0.1:9693", WorkerType::Decode, "rev-b"))
+        .unwrap();
+    registry
+        .register(prepared_encoder_with_labels(
+            "grpc://127.0.0.1:9694",
+            "rev-b",
+            "true",
+            None,
+        ))
+        .unwrap();
+    let e_b_good = make("grpc://127.0.0.1:9695", WorkerType::Encode, "rev-b");
+    e_b_good.set_overloaded(true);
+    let e_b_good_id = registry.register(e_b_good).unwrap();
+
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    registry.set_overload_shed(false);
+    let (gc_state, gc_stage) = epd_probe_and_stage(&registry, &gc_config, Some(&gc_doc));
+    let tokenizers = TokenizerRegistry::new();
+
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert!(!gc_state.readiness().workers_ready);
+    assert_eq!(
+        gc_state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert_eq!(
+        gc_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, false, false)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    // Without `e_b_good`, attempt 1 retains `d_b` via `e_b_no_refs`, then
+    // attempt 2 (`ask(&eligible)`) excludes `d_b` and lifts `d_a`.
+    registry.remove(&e_b_good_id);
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert!(gc_state.readiness().workers_ready);
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert!(gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9690".into()],
+            "grpc://127.0.0.1:9691".into(),
+            "grpc://127.0.0.1:9692".into(),
+        ))
+    );
+}
+
+/// In a mixed-runtime pool with shedding off, an open vision-capable vLLM EC
+/// producer that accepts media refs (`mm_processor=vllm`) opens an encode class
+/// in Grand Central even without a matching vLLM prefill, preventing overload
+/// lifting on an overloaded compatible SGLang encoder (`text_only` readiness,
+/// `503` for images), while Classic still lifts it and saturating the vLLM
+/// producer lets Grand Central lift it too.
+#[tokio::test]
+async fn prepared_epd_grand_central_checks_all_open_encoder_classes_before_overload_lift() {
+    use openai_protocol::worker::RuntimeType;
+
+    let make = |url, role, rev| {
+        prepared_vision_worker(
+            url,
+            role,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+            rev,
+            WorkerStatus::Ready,
+        )
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let e_sg = make("grpc://127.0.0.1:9700", WorkerType::Encode, "rev-a");
+    e_sg.set_overloaded(true);
+    registry.register(e_sg).unwrap();
+    registry
+        .register(make("grpc://127.0.0.1:9701", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    registry
+        .register(make("grpc://127.0.0.1:9702", WorkerType::Decode, "rev-a"))
+        .unwrap();
+    registry
+        .register(prepared_encoder_with_labels(
+            "grpc://127.0.0.1:9703",
+            "rev-b",
+            "true",
+            None,
+        ))
+        .unwrap();
+    let e_vllm: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9704")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .label("mm_processor", "vllm")
+            .build(),
+    );
+    registry.register(Arc::clone(&e_vllm)).unwrap();
+
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    let classic_config = RouterConfig {
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    registry.set_overload_shed(false);
+    let (gc_state, gc_stage) = epd_probe_and_stage(&registry, &gc_config, Some(&gc_doc));
+    let (classic_state, classic_stage) = epd_probe_and_stage(&registry, &classic_config, None);
+    let tokenizers = TokenizerRegistry::new();
+
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(gc_state.readiness_response().status(), StatusCode::OK);
+    assert_eq!(
+        gc_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        gc_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, false, false)
+            .await,
+        Ok((
+            vec![],
+            "grpc://127.0.0.1:9701".into(),
+            "grpc://127.0.0.1:9702".into(),
+        ))
+    );
+
+    classic_state.recompute(&registry, &tokenizers, &classic_config);
+    assert_eq!(classic_state.readiness().degraded_mode, None);
+    assert!(classic_state.readiness().models[0].ready);
+    assert_eq!(
+        classic_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9700".into()],
+            "grpc://127.0.0.1:9701".into(),
+            "grpc://127.0.0.1:9702".into(),
+        ))
+    );
+
+    // Once `e_vllm` is overloaded too, no encode class stays open and Grand
+    // Central lifts `e_sg`.
+    e_vllm.set_overloaded(true);
+    gc_state.recompute(&registry, &tokenizers, &gc_config);
+    assert_eq!(gc_state.readiness().degraded_mode, None);
+    assert!(gc_state.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9700".into()],
+            "grpc://127.0.0.1:9701".into(),
+            "grpc://127.0.0.1:9702".into(),
+        ))
+    );
+}
+
+/// Verify the four parity refinements across `decode_held_to_vision`,
+/// empty-`selection_available` overload lifting in Grand Central attempt 2,
+/// `prefer_vision` decode filtering, and Classic `selection_available` gating.
+#[tokio::test]
+async fn prepared_and_mixed_epd_readiness_matches_vision_and_selection_gate() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    let make = |url, role, rev| {
+        prepared_vision_worker(
+            url,
+            role,
+            RuntimeType::Sglang,
+            prepared_input::VERSION,
+            rev,
+            WorkerStatus::Ready,
+        )
+    };
+    let tokenizers = TokenizerRegistry::new();
+    let gc_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("gc round_robin epd");
+    let gc_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    let classic_config = RouterConfig {
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+
+    // 1. SGLang decode is NOT held to `decode_held_to_vision`: even when
+    //    `d_b` sets `supports_vision=false`, Grand Central retains it on both
+    //    attempts, blocking liveness lift of `d_a` (`503`).
+    let reg1 = Arc::new(WorkerRegistry::new());
+    reg1.set_overload_shed(false);
+    reg1.register(make("grpc://127.0.0.1:9710", WorkerType::Encode, "rev-a"))
+        .unwrap();
+    reg1.register(make("grpc://127.0.0.1:9711", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    let d_a1 = make("grpc://127.0.0.1:9712", WorkerType::Decode, "rev-a");
+    d_a1.set_stall(Some(StallReason::Wedged));
+    reg1.register(d_a1).unwrap();
+    reg1.register(make("grpc://127.0.0.1:9713", WorkerType::Encode, "rev-b"))
+        .unwrap();
+    let mut cap_b = test_capability(WorkerType::Decode, 1);
+    cap_b.kv_backend = "mooncake".into();
+    cap_b.model_revision = "rev-b".into();
+    reg1.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9714")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "false")
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&cap_b).unwrap(),
+            )
+            .label(prepared_input::PAIRING_KEY_LABEL, "rev-b")
+            .build(),
+    ))
+    .unwrap();
+    let (gc_state1, gc_stage1) = epd_probe_and_stage(&reg1, &gc_config, Some(&gc_doc));
+    gc_state1.recompute(&reg1, &tokenizers, &gc_config);
+    assert_eq!(
+        gc_state1.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        gc_stage1
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    // 2. When `selection_available` is empty (only `e_a` overloaded + Ready
+    //    `e_b_no_refs` missing `mm_processor`), Grand Central attempt 1 keeps
+    //    `d_b` and misses, then attempt 2 lifts `e_a`, drops `d_b`, and lifts `d_a`.
+    let reg2 = Arc::new(WorkerRegistry::new());
+    reg2.set_overload_shed(false);
+    let e_a2 = make("grpc://127.0.0.1:9715", WorkerType::Encode, "rev-a");
+    e_a2.set_overloaded(true);
+    reg2.register(e_a2).unwrap();
+    reg2.register(make("grpc://127.0.0.1:9716", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    let d_a2 = make("grpc://127.0.0.1:9717", WorkerType::Decode, "rev-a");
+    d_a2.set_stall(Some(StallReason::Wedged));
+    reg2.register(d_a2).unwrap();
+    reg2.register(prepared_encoder_with_labels(
+        "grpc://127.0.0.1:9718",
+        "rev-b",
+        "true",
+        None,
+    ))
+    .unwrap();
+    reg2.register(make("grpc://127.0.0.1:9719", WorkerType::Decode, "rev-b"))
+        .unwrap();
+    let (gc_state2, gc_stage2) = epd_probe_and_stage(&reg2, &gc_config, Some(&gc_doc));
+    gc_state2.recompute(&reg2, &tokenizers, &gc_config);
+    assert!(gc_state2.readiness().workers_ready);
+    assert_eq!(gc_state2.readiness().degraded_mode, None);
+    assert!(gc_state2.readiness().models[0].ready);
+    assert_eq!(
+        gc_stage2
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9715".into()],
+            "grpc://127.0.0.1:9716".into(),
+            "grpc://127.0.0.1:9717".into(),
+        ))
+    );
+
+    // 3. With `prefer_vision=true` under Classic, an available vLLM decode
+    //    advertising `supports_vision=false` beside `e_vllm` is excluded from
+    //    `eligible`, so Classic lifts overloaded `e_sg` + Wedged `d_sg` (`200`).
+    let reg3 = Arc::new(WorkerRegistry::new());
+    reg3.set_overload_shed(false);
+    let e_sg3 = make("grpc://127.0.0.1:9720", WorkerType::Encode, "rev-a");
+    e_sg3.set_overloaded(true);
+    reg3.register(e_sg3).unwrap();
+    reg3.register(make("grpc://127.0.0.1:9721", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    let d_sg3 = make("grpc://127.0.0.1:9722", WorkerType::Decode, "rev-a");
+    d_sg3.set_stall(Some(StallReason::Wedged));
+    reg3.register(d_sg3).unwrap();
+    reg3.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9723")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .label("mm_processor", "vllm")
+            .build(),
+    ))
+    .unwrap();
+    reg3.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9724")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "false")
+            .build(),
+    ))
+    .unwrap();
+    let (classic_state3, classic_stage3) = epd_probe_and_stage(&reg3, &classic_config, None);
+    classic_state3.recompute(&reg3, &tokenizers, &classic_config);
+    assert!(classic_state3.readiness().workers_ready);
+    assert_eq!(classic_state3.readiness().degraded_mode, None);
+    assert!(classic_state3.readiness().models[0].ready);
+    assert_eq!(
+        classic_stage3
+            .admit_epd_for_test(PREPARED_MODEL, true, true)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9720".into()],
+            "grpc://127.0.0.1:9721".into(),
+            "grpc://127.0.0.1:9722".into(),
+        ))
+    );
+
+    // 4. Under non-SGLang EPD Classic with shedding off, an available SGLang
+    //    `PreparedInput` encoder+P/D tuple makes `selection_available` non-empty
+    //    with a non-liveness pair, so Classic does NOT merge overloaded `e_vllm`.
+    let reg4 = Arc::new(WorkerRegistry::new());
+    reg4.set_overload_shed(false);
+    let e_vllm4: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9725")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    );
+    e_vllm4.set_overloaded(true);
+    reg4.register(e_vllm4).unwrap();
+    reg4.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9726")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_consumer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    ))
+    .unwrap();
+    reg4.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9727")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    ))
+    .unwrap();
+    reg4.register(make("grpc://127.0.0.1:9728", WorkerType::Encode, "rev-a"))
+        .unwrap();
+    reg4.register(make("grpc://127.0.0.1:9729", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    reg4.register(make("grpc://127.0.0.1:9730", WorkerType::Decode, "rev-a"))
+        .unwrap();
+    let non_sglang_cfg = RouterConfig {
+        startup_worker_runtime_type: None,
+        worker_overload_shed: false,
+        ..prepared_config()
+    };
+    let (non_sglang_state, non_sglang_stage) = epd_probe_and_stage(&reg4, &non_sglang_cfg, None);
+    non_sglang_state.recompute(&reg4, &tokenizers, &non_sglang_cfg);
+    assert_eq!(
+        non_sglang_state.readiness_response().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        non_sglang_state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
+    assert_eq!(
+        non_sglang_state.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+    // Selection picks the available SGLang tuple (later refused by EncodeStage
+    // with 400 sglang_epd_not_enabled) and never lifts overloaded `e_vllm4`.
+    assert_eq!(
+        non_sglang_stage
+            .admit_epd_for_test(PREPARED_MODEL, true, false)
+            .await,
+        Ok((
+            vec!["grpc://127.0.0.1:9728".into()],
+            "grpc://127.0.0.1:9729".into(),
+            "grpc://127.0.0.1:9730".into(),
+        ))
+    );
+
+    // 5. Prefill parity in `non_sglang_epd`: an admitted SGLang prefill blocks
+    //    lifting a wedged vLLM prefill in both Grand Central and Classic (`503`).
+    let reg5 = Arc::new(WorkerRegistry::new());
+    reg5.set_overload_shed(false);
+    reg5.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9731")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    ))
+    .unwrap();
+    let p_vllm5: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9732")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_consumer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    );
+    p_vllm5.set_stall(Some(StallReason::Wedged));
+    reg5.register(p_vllm5).unwrap();
+    reg5.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9733")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .build(),
+    ))
+    .unwrap();
+    reg5.register(make("grpc://127.0.0.1:9734", WorkerType::Encode, "rev-a"))
+        .unwrap();
+    reg5.register(make("grpc://127.0.0.1:9735", WorkerType::Prefill, "rev-a"))
+        .unwrap();
+    let d_sg5 = make("grpc://127.0.0.1:9736", WorkerType::Decode, "rev-a");
+    d_sg5.set_stall(Some(StallReason::Wedged));
+    reg5.register(d_sg5).unwrap();
+    let non_sglang_gc_cfg = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(gc_doc.clone()),
+        ..non_sglang_cfg.clone()
+    };
+    let (ns_gc_state5, ns_gc_stage5) =
+        epd_probe_and_stage(&reg5, &non_sglang_gc_cfg, Some(&gc_doc));
+    let (ns_cl_state5, ns_cl_stage5) = epd_probe_and_stage(&reg5, &non_sglang_cfg, None);
+    for (state, stage, cfg, media_refs) in [
+        (&ns_gc_state5, &ns_gc_stage5, &non_sglang_gc_cfg, false),
+        (&ns_cl_state5, &ns_cl_stage5, &non_sglang_cfg, false),
+    ] {
+        state.recompute(&reg5, &tokenizers, cfg);
+        assert_eq!(
+            state.readiness_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            state.readiness().models[0].reason,
+            Some("no_compatible_epd_pipeline")
+        );
+        assert_eq!(
+            stage
+                .admit_epd_for_test(PREPARED_MODEL, true, media_refs)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    // 6. Prefill parity in `sglang_epd`: an admitted vLLM prefill blocks
+    //    lifting a wedged SGLang prefill in both Grand Central and Classic (`503`).
+    let reg6 = Arc::new(WorkerRegistry::new());
+    reg6.set_overload_shed(false);
+    reg6.register(make("grpc://127.0.0.1:9737", WorkerType::Encode, "rev-a"))
+        .unwrap();
+    let p_sg6 = make("grpc://127.0.0.1:9738", WorkerType::Prefill, "rev-a");
+    p_sg6.set_stall(Some(StallReason::Wedged));
+    reg6.register(p_sg6).unwrap();
+    reg6.register(make("grpc://127.0.0.1:9739", WorkerType::Decode, "rev-a"))
+        .unwrap();
+    reg6.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9740")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .label("mm_processor", "vllm")
+            .build(),
+    ))
+    .unwrap();
+    reg6.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9741")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_consumer")
+            .label("ec_connector", "ECCPUConnector")
+            .build(),
+    ))
+    .unwrap();
+    let d_vllm6: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9742")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("supports_vision", "true")
+            .build(),
+    );
+    d_vllm6.set_stall(Some(StallReason::Wedged));
+    reg6.register(d_vllm6).unwrap();
+    let (gc_state6, gc_stage6) = epd_probe_and_stage(&reg6, &gc_config, Some(&gc_doc));
+    let (cl_state6, cl_stage6) = epd_probe_and_stage(&reg6, &classic_config, None);
+    for (state, stage, cfg) in [
+        (&gc_state6, &gc_stage6, &gc_config),
+        (&cl_state6, &cl_stage6, &classic_config),
+    ] {
+        state.recompute(&reg6, &tokenizers, cfg);
+        assert_eq!(
+            state.readiness_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            state.readiness().models[0].reason,
+            Some("no_compatible_epd_pipeline")
+        );
+        assert_eq!(
+            stage.admit_epd_for_test(PREPARED_MODEL, true, true).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 }
 
