@@ -98,23 +98,30 @@ struct Sheet {
 }
 
 /// A poll's answer as an engine sends it: one entry for each rank it names.
+/// An answer that names no rank sets `dp_rank_count: 0` so the load monitor
+/// treats it as rank removal rather than an unpopulated managed-width poll.
 fn answer(ranks: u16, figures: &[Option<Figures>]) -> WorkerLoadResponse {
-    WorkerLoadResponse {
-        dp_rank_count: i32::from(ranks),
-        loads: figures
-            .iter()
-            .enumerate()
-            .filter_map(|(at, figures)| {
-                figures.map(|figures| SchedulerLoadSnapshot {
-                    dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
-                    num_waiting_reqs: i32::try_from(figures.waiting)
-                        .expect("a recorded count fits the report's field"),
-                    token_usage: figures.usage,
-                    active_token_usage: figures.active,
-                    ..SchedulerLoadSnapshot::default()
-                })
+    let loads: Vec<SchedulerLoadSnapshot> = figures
+        .iter()
+        .enumerate()
+        .filter_map(|(at, figures)| {
+            figures.map(|figures| SchedulerLoadSnapshot {
+                dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
+                num_waiting_reqs: i32::try_from(figures.waiting)
+                    .expect("a recorded count fits the report's field"),
+                token_usage: figures.usage,
+                active_token_usage: figures.active,
+                ..SchedulerLoadSnapshot::default()
             })
-            .collect(),
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count: if loads.is_empty() {
+            0
+        } else {
+            i32::from(ranks)
+        },
+        loads,
         ..WorkerLoadResponse::default()
     }
 }
