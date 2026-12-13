@@ -101,6 +101,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// against. Default empty: a spec block alone still enables protection
     /// for this worker.
     overload_defaults: OverloadThresholds,
+    /// Explicit group DP width preserved when grouped registration clears
+    /// `spec.dp_size`.
+    group_dp_size: Option<usize>,
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
@@ -136,6 +139,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             initial_status: None,
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
+            group_dp_size: None,
             discovered_labels: HashMap::new(),
         }
     }
@@ -166,6 +170,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // the registry's replacement adopts the live breaker and its state.
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
+            builder.group_dp_size = previous.explicit_group_dp_size;
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             builder
                 .http_request_base_url
@@ -179,10 +184,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             if previous.http_client.is_initialized() {
                 builder = builder.http_client_slot(Arc::clone(&previous.http_client));
             }
-        } else if let Some(client) = worker.http_client_handle_if_initialized() {
-            // Non-BasicWorker implementations adopt an already-initialized
-            // client without forcing a deferred slot.
-            builder = builder.http_client(client);
+        } else {
+            if metadata.spec.dp_rank.is_none() {
+                builder.group_dp_size = worker.load_dp_size();
+            }
+            if let Some(client) = worker.http_client_handle_if_initialized() {
+                // Non-BasicWorker implementations adopt an already-initialized
+                // client without forcing a deferred slot.
+                builder = builder.http_client(client);
+            }
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
@@ -463,6 +473,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Preserve the expected group DP width for load-report completeness when
+    /// grouped worker registration leaves `spec.dp_size` unset.
+    pub fn group_dp_size(mut self, size: Option<usize>) -> Self {
+        self.group_dp_size = size;
+        self
+    }
+
     /// Configure a grouped ZMQ DP worker: one worker and one socket set that
     /// `size` engines dial into. Sets `dp_size` without a rank — the URL is
     /// untouched and the worker is not rank-pinned; the connector balances
@@ -489,6 +506,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // localhost).
         if self.spec.connection_mode != ConnectionMode::Zmq {
             self.spec.bootstrap_host = bootstrap_host(&self.spec);
+        }
+        let explicit_group_dp_size = self
+            .group_dp_size
+            .or(self.spec.load_dp_size)
+            .filter(|&width| width > 0);
+        if self.spec.dp_rank.is_some() || self.spec.dp_size.is_some() {
+            self.spec.load_dp_size = None;
+        } else {
+            self.spec.load_dp_size = explicit_group_dp_size;
         }
 
         // Resolve health config: use explicit config if set, otherwise
@@ -556,6 +582,21 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         let resilience = self.resilience.unwrap_or_default();
 
+        let status_tables = StatusTables::of(&resilience);
+        let resolved_load_dp_size = if metadata.spec.dp_rank.is_some() {
+            None
+        } else {
+            metadata
+                .spec
+                .dp_size
+                .or_else(|| {
+                    crate::labels::load_dp_size_from_labels(&metadata.spec.labels)
+                        .ok()
+                        .flatten()
+                })
+                .or(explicit_group_dp_size)
+        };
+
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
@@ -581,7 +622,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,
             http_request_base_url: self.http_request_base_url,
-            status_tables: StatusTables::of(&resilience),
+            status_tables,
+            explicit_group_dp_size,
+            resolved_load_dp_size,
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
@@ -1231,5 +1274,111 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_preserves_load_dp_size_for_lazy_non_basic_worker() {
+        use std::any::Any;
+
+        use async_trait::async_trait;
+
+        use crate::{health::circuit_breaker::CircuitState, identity::error::WorkerResult};
+
+        #[derive(Debug)]
+        struct NonBasicLazy(BasicWorker);
+
+        #[async_trait]
+        impl Worker for NonBasicLazy {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.0.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.0.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.0.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                None
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+            fn load_dp_size(&self) -> Option<usize> {
+                self.0.load_dp_size()
+            }
+        }
+
+        let inner = BasicWorkerBuilder::new("grpc://10.0.0.8:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .group_dp_size(Some(4))
+            .build();
+        assert_eq!(inner.dp_size(), None);
+        assert_eq!(inner.load_dp_size(), Some(4));
+
+        let wrapped: Arc<dyn Worker> = Arc::new(NonBasicLazy(inner));
+        let rebuilt = BasicWorkerBuilder::carrying(&wrapped).build();
+        assert_eq!(rebuilt.dp_size(), None);
+        assert_eq!(rebuilt.load_dp_size(), Some(4));
     }
 }

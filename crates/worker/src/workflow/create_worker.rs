@@ -251,8 +251,19 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     if let Some((discovery, _)) = existing_group {
                         builder = builder.zmq_rank_discovery(discovery.clone());
                     }
-                } else if discover_zmq {
-                    builder = builder.zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
+                } else {
+                    builder = builder.group_dp_size(
+                        context
+                            .data
+                            .dp_info
+                            .as_ref()
+                            .map(|info| info.dp_size)
+                            .or(config.dp_size)
+                            .or(config.load_dp_size),
+                    );
+                    if discover_zmq {
+                        builder = builder.zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
+                    }
                 }
                 if let Some(ref c) = kv_connector {
                     builder = builder.kv_connector(c);

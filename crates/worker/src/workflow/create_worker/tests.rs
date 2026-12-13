@@ -1478,3 +1478,105 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
 
     assert_eq!(card.aliases, ["second", "first", "third"]);
 }
+
+#[tokio::test]
+async fn grouped_grpc_worker_keeps_load_dp_size_after_registration() {
+    let host = ordinary_host();
+    let mut from_labels = WorkerSpec::new("worker-labels:9000");
+    from_labels.dp_size = Some(2);
+    let mut data_labels = local_data(from_labels, ConnectionMode::Grpc, Arc::clone(&host));
+    data_labels.discovered_labels = labels_of(&[("served_model_name", "m"), ("dp_size", "4")]);
+    let mut ctx_labels = WorkflowContext::new(WorkflowInstanceId::new(), data_labels);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut ctx_labels)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker_labels = &ctx_labels.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(worker_labels.dp_size(), None);
+    assert_eq!(worker_labels.load_dp_size(), Some(4));
+
+    let mut from_config = WorkerSpec::new("worker-config:9000");
+    from_config.dp_size = Some(4);
+    let mut data_config = local_data(from_config, ConnectionMode::Grpc, Arc::clone(&host));
+    data_config.discovered_labels = labels_of(&[("served_model_name", "m")]);
+    let mut ctx_config = WorkflowContext::new(WorkflowInstanceId::new(), data_config);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut ctx_config)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker_config = &ctx_config.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(worker_config.dp_size(), None);
+    assert_eq!(worker_config.load_dp_size(), Some(4));
+
+    let grouped_host = ProbingHost::with_settings(
+        crate::settings::RegistrationSettings {
+            dp_awareness: crate::settings::RoleDpAwareness {
+                prefill: false,
+                decode: false,
+                encode: false,
+            },
+            ..registration_settings()
+        },
+        ScriptedConnector::default(),
+    );
+    let mut dp_info_spec = WorkerSpec::new("worker-dp-info:9000");
+    dp_info_spec.worker_type = WorkerType::Prefill;
+    let mut data_dp_info = local_data(
+        dp_info_spec,
+        ConnectionMode::Grpc,
+        Arc::clone(&grouped_host),
+    );
+    data_dp_info.discovered_labels = labels_of(&[("served_model_name", "m")]);
+    data_dp_info.dp_info = Some(DpInfo {
+        dp_size: 4,
+        model_id: "m".to_string(),
+    });
+    let mut ctx_dp_info = WorkflowContext::new(WorkflowInstanceId::new(), data_dp_info);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut ctx_dp_info)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let workers_dp_info = ctx_dp_info.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers_dp_info.len(), 1);
+    let worker_dp_info = &workers_dp_info[0];
+    assert_eq!(worker_dp_info.dp_size(), None);
+    assert_eq!(worker_dp_info.load_dp_size(), Some(4));
+
+    let rebuilt = BasicWorkerBuilder::carrying(worker_config).build();
+    assert_eq!(rebuilt.dp_size(), None);
+    assert_eq!(rebuilt.load_dp_size(), Some(4));
+
+    assert_eq!(worker_config.metadata().spec.load_dp_size, Some(4));
+    let from_spec = BasicWorkerBuilder::from_spec((*worker_config.metadata().spec).clone()).build();
+    assert_eq!(from_spec.dp_size(), None);
+    assert_eq!(from_spec.load_dp_size(), Some(4));
+
+    let mut subset_spec = WorkerSpec::new("worker-subset:9000");
+    subset_spec.dp_size = Some(4);
+    let mut data_subset = local_data(subset_spec, ConnectionMode::Grpc, Arc::clone(&host));
+    data_subset.discovered_labels = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        ("managed_dp_size", "2"),
+    ]);
+    let mut ctx_subset = WorkflowContext::new(WorkflowInstanceId::new(), data_subset);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut ctx_subset)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker_subset = &ctx_subset.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(worker_subset.dp_size(), None);
+    assert_eq!(worker_subset.load_dp_size(), Some(2));
+}

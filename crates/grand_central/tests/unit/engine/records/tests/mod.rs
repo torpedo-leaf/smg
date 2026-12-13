@@ -7,7 +7,7 @@ use smg_worker::{
     identity::builder::BasicWorkerBuilder,
     load::state::one_rank_load,
     test_support::{no_health_check, ready_worker},
-    worker::{WorkerSpec, WorkerType},
+    worker::{ConnectionMode, WorkerSpec, WorkerType},
 };
 
 use super::*;
@@ -432,10 +432,11 @@ fn the_hash_ring_with_no_load_bound_rests_its_rows() {
     });
     assert_eq!(read(bounded), 1, "a bound reads the count");
     let beside = staged("consistent_hashing", &|profile| {
-        profile.score.push("least-requests".into());
+        profile.score = vec![ring(None, None), "least-requests".into()];
     });
     assert_eq!(read(beside), 1, "a second scorer reads the count");
     let by_count = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, None)];
         profile.pick = "count-first".into();
     });
     assert_eq!(read(by_count), 1, "count-first: it reads the count");
@@ -1229,13 +1230,30 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
 
     let spec = applied("cache_aware");
     let clock = DecisionClock::new();
-    let workers: Vec<Arc<dyn Worker>> = (0..4)
+    let mut workers: Vec<Arc<dyn Worker>> = (0..6)
         .map(|i| {
-            let url = format!("http://10.0.0.{}:8000", i + 1);
+            let (url, mode, dp_size, labels) = match i {
+                // Grouped gRPC clears `spec.dp_size = None` at registration and
+                // keeps engine width in labels / `load_dp_size`.
+                4 => (
+                    "grpc://10.0.0.5:50051".to_owned(),
+                    ConnectionMode::Grpc,
+                    None,
+                    [("dp_size".to_owned(), "4".to_owned())].into(),
+                ),
+                _ => (
+                    format!("http://10.0.0.{}:8000", i + 1),
+                    ConnectionMode::Http,
+                    Some(4),
+                    Default::default(),
+                ),
+            };
             Arc::new(
                 <BasicWorkerBuilder>::from_spec(WorkerSpec {
                     worker_type: WorkerType::Regular,
-                    dp_size: Some(4),
+                    connection_mode: mode,
+                    dp_size,
+                    labels,
                     ..WorkerSpec::new(url)
                 })
                 .health_config(no_health_check())
@@ -1243,6 +1261,33 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
             ) as Arc<dyn Worker>
         })
         .collect();
+    for (idx, stamped) in [(6usize, "unstamped"), (7usize, "stamped")] {
+        let mut zmq_spec = WorkerSpec::new(format!("ipc:///tmp/zmq-{stamped}-{idx}.ipc"));
+        zmq_spec.connection_mode = ConnectionMode::Zmq;
+        workers.push(Arc::new(
+            <BasicWorkerBuilder>::from_spec(zmq_spec)
+                .health_config(no_health_check())
+                .build(),
+        ));
+    }
+    workers.push(Arc::new(
+        <BasicWorkerBuilder>::from_spec(WorkerSpec {
+            dp_size: Some(4),
+            ..WorkerSpec::new("http://10.0.0.9:8000")
+        })
+        .health_config(no_health_check())
+        .build(),
+    ));
+    for (idx, tag) in [(9usize, "partial-abort"), (10usize, "sampled-all")] {
+        let mut zmq_spec = WorkerSpec::new(format!("ipc:///tmp/zmq-{tag}-{idx}.ipc"));
+        zmq_spec.connection_mode = ConnectionMode::Zmq;
+        zmq_spec.dp_size = Some(2);
+        workers.push(Arc::new(
+            <BasicWorkerBuilder>::from_spec(zmq_spec)
+                .health_config(no_health_check())
+                .build(),
+        ));
+    }
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let origin = Instant::now();
     let old = origin + Duration::from_secs(1);
@@ -1256,6 +1301,7 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
 
     // Worker 1: HTTP `/metrics` single-row unstamped whole-worker aggregate -> complete.
     let mut scraped = one_rank_load(0, 0.0, 0.0);
+    scraped.whole_worker_aggregate = true;
     scraped.sampled_at = Some(fresh);
     scraped.loads[0].sampled_at = None;
 
@@ -1295,11 +1341,94 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
     let mut delayed = skewed.clone();
     delayed.sampled_at = Some(old);
 
+    // Worker 4: incomplete 1-of-4 grouped gRPC GetLoads (unstamped, dp_rank_count == 1) -> partial.
+    let mut grpc_partial = one_rank_load(0, 0.0, 0.0);
+    grpc_partial.timestamp = "2026-12-12T00:00:00Z".to_owned();
+    grpc_partial.sampled_at = Some(fresh);
+    grpc_partial.loads[0].sampled_at = None;
+
+    // Worker 5: unstamped 1-of-4 native HTTP `/v1/loads` (not a Prometheus aggregate) -> partial.
+    let mut http_v1_partial = one_rank_load(0, 0.0, 0.0);
+    http_v1_partial.sampled_at = Some(fresh);
+    http_v1_partial.loads[0].sampled_at = None;
+
+    // Worker 6: unstamped direct ZMQ poll -> row.load kept for KV/non-spill stages,
+    // excluded from spill gate (`!allows_spill()`).
+    let mut zmq_unstamped = one_rank_load(0, 0.0, 0.0);
+    zmq_unstamped.sampled_at = Some(fresh);
+    zmq_unstamped.loads[0].sampled_at = None;
+
+    // Worker 7: stamped ZMQ report -> keeps spill-gate eligibility.
+    let mut zmq_stamped = one_rank_load(0, 0.0, 0.0);
+    zmq_stamped.timestamp = "2026-12-12T00:00:00Z".to_owned();
+    zmq_stamped.sampled_at = Some(fresh);
+    zmq_stamped.loads[0].sampled_at = Some(fresh);
+
+    // Worker 8: downstream gateway fleet rollup (`worker: Some(...)`, not DP ranks) -> complete
+    // even when registered with a backend `dp_size`.
+    let fleet_rollup = WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(fresh),
+        loads: vec![SchedulerLoadSnapshot {
+            worker: Some("http://downstream-0:8000".to_owned()),
+            sampled_at: Some(fresh),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Worker 9: direct 2-rank ZMQ where rank 1 lost its backend sample on a local abort ->
+    // `NO_SPILL` so poll `sampled_at` cannot stand in for the unstamped rank.
+    let zmq_partial_unstamped = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(fresh),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(fresh),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Worker 10: direct 2-rank ZMQ where every rank carries its own backend observation
+    // timestamp -> spill-gate eligible and dated by its oldest rank (`old`).
+    let zmq_sampled_all = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(fresh),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(old),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(fresh),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
     let loads = LoadSnapshot::from_loads_for_test(vec![
         (workers[0].url().to_owned(), pushed_one),
         (workers[1].url().to_owned(), scraped),
         (workers[2].url().to_owned(), skewed),
         (workers[3].url().to_owned(), delayed),
+        (workers[4].url().to_owned(), grpc_partial),
+        (workers[5].url().to_owned(), http_v1_partial),
+        (workers[6].url().to_owned(), zmq_unstamped),
+        (workers[7].url().to_owned(), zmq_stamped),
+        (workers[8].url().to_owned(), fleet_rollup),
+        (workers[9].url().to_owned(), zmq_partial_unstamped),
+        (workers[10].url().to_owned(), zmq_sampled_all),
     ]);
     let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
     let mut rows = Vec::new();
@@ -1317,8 +1446,30 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
     );
     assert!(
         written[1].load.expect("w1").is_complete(),
-        "single unstamped aggregate report stays complete"
+        "HTTP /metrics whole-worker aggregate stays complete"
     );
+    assert!(
+        !written[4].load.expect("w4").is_complete(),
+        "incomplete 1-of-4 grouped gRPC report must be marked partial"
+    );
+    assert!(
+        !written[5].load.expect("w5").is_complete(),
+        "unstamped 1-of-4 native HTTP /v1/loads report must be marked partial"
+    );
+    let w6 = written[6].load.expect("w6");
+    assert!(w6.is_complete());
+    assert!(!w6.allows_spill());
+    assert!(
+        cutoff.load(&written[6]).is_some(),
+        "unstamped direct ZMQ report remains visible to non-spill stages"
+    );
+    assert!(
+        cutoff.spill_load(&written[6]).is_none(),
+        "unstamped direct ZMQ report must not feed the spill gate"
+    );
+    let w7 = written[7].load.expect("w7");
+    assert!(w7.allows_spill());
+    assert!(cutoff.spill_load(&written[7]).is_some());
     assert!(written[2].load.expect("w2").is_complete());
     assert_eq!(
         written[2].load_sampled_at_micros,
@@ -1333,5 +1484,161 @@ fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
         written[3].load_sampled_at_micros,
         clock.micros(old),
         "delayed report keeps its oldest rank timestamp"
+    );
+    assert!(
+        written[8].load.expect("w8").is_complete(),
+        "gateway fleet rollup must not be marked partial by expected engine dp_size"
+    );
+    let w9 = written[9].load.expect("w9");
+    assert!(w9.is_complete());
+    assert!(!w9.allows_spill());
+    assert!(cutoff.spill_load(&written[9]).is_none());
+    let w10 = written[10].load.expect("w10");
+    assert!(w10.allows_spill());
+    assert_eq!(
+        written[10].load_sampled_at_micros,
+        clock.micros(old),
+        "all-sampled direct ZMQ report is dated by its oldest rank"
+    );
+    assert!(cutoff.spill_load(&written[10]).is_none());
+}
+
+#[cfg(feature = "worker-host")]
+#[tokio::test]
+async fn grouped_grpc_worker_from_create_step_reports_partial_ranks_in_records() {
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::{
+            engine::{EngineConnection, EngineConnector, ZmqLink},
+            http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        },
+        jobs::{WorkerJobAsker, WorkerRegistrationMode},
+        registry::WorkerRegistry,
+        settings::RegistrationSettings,
+        worker::{RuntimeType, WorkerLoadResponse},
+        workflow::{
+            CreateLocalWorkerStep, WorkerKind, WorkerRegistrationWorkflowData, WorkflowHost,
+        },
+    };
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use crate::worker_host::Members;
+
+    struct Host {
+        registry: Arc<WorkerRegistry<Members>>,
+        settings: RegistrationSettings,
+        clients: WorkerHttpClientCache,
+    }
+
+    #[derive(Debug)]
+    struct NoConnection;
+
+    #[async_trait]
+    impl EngineConnector for NoConnection {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("no connection".to_owned())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("no connection".to_owned())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("no connection".to_owned())
+        }
+    }
+
+    impl WorkflowHost for Host {
+        type Generation = Members;
+        type RegistrationNotes = ();
+
+        fn worker_registry(&self) -> &Arc<WorkerRegistry<Members>> {
+            &self.registry
+        }
+
+        fn worker_client_cache(&self) -> &WorkerHttpClientCache {
+            &self.clients
+        }
+
+        fn registration_settings(&self) -> &RegistrationSettings {
+            &self.settings
+        }
+
+        fn engine_connector(&self) -> Arc<dyn EngineConnector> {
+            Arc::new(NoConnection)
+        }
+    }
+
+    let host = Arc::new(Host {
+        registry: Arc::new(WorkerRegistry::new()),
+        settings: RegistrationSettings {
+            dp_awareness: Default::default(),
+            upstream_http2: false,
+            health_check_timeout_secs: 5,
+            startup_timeout_secs: 67,
+            startup_delay_secs: 11,
+            startup_check_interval_secs: 7,
+            model_path: None,
+            model_aliases: Default::default(),
+            retry: Default::default(),
+            retries_enabled: true,
+            circuit_breaker: Default::default(),
+            circuit_breaker_enabled: true,
+            overload_defaults: Default::default(),
+            health: no_health_check(),
+            health_endpoint: "/health".to_owned(),
+            zmq_startup_timeout_secs: 3,
+            request_timeout_secs: 30,
+        },
+        clients: WorkerHttpClientCache::new(WorkerHttpClientSettings {
+            client_identity: None,
+            ca_certificates: Vec::new(),
+            upstream_http2: false,
+            request_timeout_secs: 30,
+            pool_idle_timeout_secs: 0,
+        }),
+    });
+    let mut cfg = WorkerSpec::new("grpc://10.0.0.9:50051");
+    cfg.connection_mode = ConnectionMode::Grpc;
+    cfg.dp_size = Some(4);
+    let mut data = WorkerRegistrationWorkflowData::new(
+        cfg,
+        WorkerRegistrationMode::Upsert,
+        host,
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    let mut cx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut cx).await.unwrap(),
+        StepResult::Success
+    );
+    let workers = cx.data.actual_workers.expect("created workers");
+    assert_eq!(workers[0].dp_size(), None);
+    assert_eq!(workers[0].load_dp_size(), Some(4));
+
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let fresh = Instant::now() + Duration::from_secs(10);
+    let mut partial = one_rank_load(0, 0.0, 0.0);
+    partial.timestamp = "2026-12-12T00:00:00Z".to_owned();
+    partial.sampled_at = Some(fresh);
+    partial.loads[0].sampled_at = None;
+    let loads = LoadSnapshot::from_loads_for_test(vec![(
+        workers[0].url().to_owned(),
+        WorkerLoadResponse { ..partial },
+    )]);
+    let live = Live::at(spec.engine(), &clock, fresh, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert!(
+        !written[0].load.expect("w0").is_complete(),
+        "real grouped gRPC registration must preserve load width for partial-rank detection"
     );
 }

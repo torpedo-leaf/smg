@@ -1368,7 +1368,11 @@ fn packed_fast_path_matches_general_scoring_and_margin_held() {
     let mut reached_wide = 0u32;
     let mut reached_packed = 0u32;
     for round in 0..2_000u32 {
-        let n = 1 + next(16) as u32;
+        let n = if round % 3 == 0 {
+            17 + next(24) as u32
+        } else {
+            1 + next(16) as u32
+        };
         let wide = round % 7 == 0;
         let mut pool = Vec::with_capacity(n as usize);
         let mut column = Vec::with_capacity(n as usize);
@@ -1409,7 +1413,13 @@ fn packed_fast_path_matches_general_scoring_and_margin_held() {
             } else {
                 Phase::Single
             },
+            hash_kind: if round % 11 == 0 {
+                HashKind::Text
+            } else {
+                HashKind::Token
+            },
             prompt_tokens: 16_384,
+            prompt_bytes: 65_536,
             ..facts(64)
         };
         let mut packed_out = vec![0.0; kept_rows.len()];
@@ -1430,14 +1440,32 @@ fn packed_fast_path_matches_general_scoring_and_margin_held() {
             packed_margin, general_margin,
             "round {round}: packed vs general margin_held diverged"
         );
+        let mut front_fast = vec![0.0; kept_rows.len()];
+        let mut front_general = vec![0.0; kept_rows.len()];
+        let (_, said_fast) =
+            stage.score_front(&req, &pool, &kept_rows, &kept_rows, &mut front_fast);
+        let (_, said_general) = stage.score_front_with(
+            &req,
+            &pool,
+            &kept_rows,
+            &kept_rows,
+            &mut front_general,
+            |c| c.load.as_ref(),
+        );
+        assert_eq!(
+            (front_fast, said_fast),
+            (front_general, said_general),
+            "round {round}: packed vs general score_front diverged"
+        );
     }
     assert!(reached_packed > 1_000 && reached_wide > 200);
 }
 
-/// Empty-column (`facts.affinity.is_empty()`) fast paths (`under_empty_small`,
-/// `pack_empty`, `pack_empty_tail`, `score_packed_empty_queue`, and
-/// `score_packed_empty::<0>`) match `rank_general` score-for-score and on
-/// `ScoreFront` across small, packed, tail, and wide pools.
+/// Empty-column (`facts.affinity.is_empty()`) fast paths (`score_empty_small`,
+/// `finish_empty_small`, `score_empty_packed`, `pack_empty`, `pack_empty_tail`,
+/// `score_packed_empty_queue`, and `score_packed_empty::<0>`) match
+/// `rank_general` score-for-score and on `ScoreFront` across small, packed,
+/// tail, and wide pools.
 #[test]
 fn empty_column_fast_paths_match_general_scoring() {
     let now = 10_000_000u64;
@@ -1521,4 +1549,308 @@ fn empty_column_fast_paths_match_general_scoring() {
             "round {round} (n={n}): empty-column score_front diverged from rank_general"
         );
     }
+}
+
+#[test]
+fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
+    let stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    assert_eq!(stage.spread(), ScoreSpread::Any);
+    assert!(stage.weighs_every_holder());
+
+    // Under the spill gate: deepest=10 -> 1.0, runner-up=8 -> 0.9, runner-up=5 -> 0.75, cold=0 -> 0.5.
+    let pool = [
+        candidate(0, 0, 10),
+        candidate(1, 0, 8),
+        candidate(2, 0, 5),
+        candidate(3, 0, 0),
+    ];
+    let scored = scores(&stage, &facts(16), &pool);
+    assert_eq!(scored, vec![1.0, 0.9, 0.75, 0.5]);
+
+    // When the deepest holder spills over the gate, the runner-up beats the cold worker
+    // instead of tying at 0.5.
+    let spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
+    let spill_scored = scores(&stage, &facts(16), &spill_pool);
+    assert_eq!(spill_scored, vec![0.0, 0.9, 0.5]);
+
+    // `rank_drawn` behind a draw matches the full-pool pass identically.
+    let spill_candidates: Vec<Candidate> = spill_pool.iter().map(|(c, _)| *c).collect();
+    let holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 10,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+    ];
+    let order = [0u32, 1, 2];
+    let drawn = AffinityRows {
+        holders: &holders,
+        mean_in_flight: Some(mean_in_flight(
+            &RequestFacts::default(),
+            &spill_candidates,
+            &order,
+        )),
+        ..AffinityRows::default()
+    };
+    let drawn_req = RequestFacts {
+        named: Some(drawn),
+        ..facts(16)
+    };
+    let mut drawn_out = vec![0.0; 3];
+    let (_, front) = stage.score_front(
+        &drawn_req,
+        &spill_candidates,
+        &order,
+        &order,
+        &mut drawn_out,
+    );
+    assert_eq!(front, ScoreFront::Unsaid);
+    assert_eq!(drawn_out, spill_scored);
+
+    // Runner-up respects its own prefix-priced spill margin when priced:
+    // Loads [32, 18, 0, 0, 0] have mean=10, rel=15, abs=17 (unpriced).
+    // At in_flight=18 the runner-up exceeds both unpriced bounds (scores 0.0),
+    // but with 8 blocks * 16 tokens / 8 = 16 margin (capped at abs=17), the bound rises to 10 + 16 = 26 (scores 0.9).
+    let unpriced_pool = [
+        candidate(0, 32, 10),
+        candidate(1, 18, 8),
+        candidate(2, 0, 0),
+        candidate(3, 0, 0),
+        candidate(4, 0, 0),
+    ];
+    let unpriced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 0,
+            ..Gates::default()
+        },
+    );
+    let unpriced_scored = scores(&unpriced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        unpriced_scored[1], 0.0,
+        "runner-up over unpriced gate must spill: {unpriced_scored:?}"
+    );
+    let priced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 8,
+            ..Gates::default()
+        },
+    );
+    let priced_scored = scores(&priced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        priced_scored[1], 0.9,
+        "runner-up under its own prefix-priced margin must score 0.9: {priced_scored:?}"
+    );
+    assert_eq!(priced_scored[2], 0.5);
+
+    // Runner-up obeys fresh backend queue-spill gate: min_backlog = 0.
+    // Worker 1 (128 blocks = 2,048 tokens, 2,048 waiting) stays at 0.75,
+    // while Worker 2 (64 blocks = 1,024 tokens, 1,025 waiting > 1,024) spills to 0.0.
+    let q_now = 10_000_000u64;
+    let q_pool = [
+        with_report(candidate(0, 0, 256), 0, 0, 0, q_now - 50_000),
+        with_report(candidate(1, 0, 128), 0, 0, 2_048, q_now - 50_000),
+        with_report(candidate(2, 0, 64), 0, 0, 1_025, q_now - 50_000),
+        with_report(candidate(3, 0, 0), 0, 0, 0, q_now - 50_000),
+    ];
+    let q_hashes = [1u64; 256];
+    let q_req = RequestFacts {
+        now_micros: q_now,
+        block_hashes: &q_hashes,
+        prompt_tokens: 256 * 16,
+        ..facts(64)
+    };
+    let q_scored = scores(&stage, &q_req, &q_pool);
+    assert_eq!(q_scored, vec![1.0, 0.75, 0.0, 0.5]);
+}
+
+#[test]
+fn proportional_rejects_positive_temperature_in_spec_and_keeps_full_step_if_drawn() {
+    use crate::document::spec::PolicySpec;
+
+    let yaml = |extra: &str| {
+        format!(
+            "
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+{extra}
+    pick: best
+bindings:
+  - profile: p
+"
+        )
+    };
+    let rejected: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 2.0")).expect("valid yaml");
+    let err = rejected
+        .validate()
+        .expect_err("proportional: true with temperature > 0 must be rejected");
+    assert!(
+        err.to_string().contains("proportional"),
+        "expected proportional validation error, got: {err}"
+    );
+
+    let zero_temp: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 0.0")).expect("valid yaml");
+    zero_temp
+        .validate()
+        .expect("proportional: true with temperature: 0.0 should validate");
+
+    let decay_yaml = "
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+          decay: 1.0
+    pick: best
+bindings:
+  - profile: p
+";
+    let decay_spec: PolicySpec = serde_yaml::from_str(decay_yaml).expect("valid yaml");
+    decay_spec
+        .validate()
+        .expect("proportional: true with decay > 0 and no temperature should validate");
+
+    // Defensive check when constructed directly bypassing spec validation:
+    // at realistic block depths [256, 128, 64, 0], if a tempered draw selects 128,
+    // the unselected deeper 256-block holder drops to 0.5 (full 0.5 step below 1.0),
+    // while the shallower 64-block holder scores 0.5 + 0.5 * 64/128 = 0.75.
+    let tempered = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            temperature: Some(2.0),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    let pool = [
+        candidate(0, 0, 256),
+        candidate(1, 0, 128),
+        candidate(2, 0, 64),
+        candidate(3, 0, 0),
+    ];
+    let hashes = [1u64; 256];
+    let mut saw_128_draw = false;
+    for seed in 0..256u64 {
+        let req = RequestFacts {
+            seed,
+            block_hashes: &hashes,
+            block_size: 16,
+            prompt_tokens: 256 * 16,
+            ..RequestFacts::default()
+        };
+        let scored = scores(&tempered, &req, &pool);
+        let ones = scored.iter().filter(|&&s| s == 1.0).count();
+        assert_eq!(
+            ones, 1,
+            "seed {seed}: exactly one depth must hold 1.0, got {scored:?}"
+        );
+        if scored[1] == 1.0 {
+            saw_128_draw = true;
+            assert_eq!(
+                scored[0], 0.5,
+                "unselected deeper holder must drop to 0.5 for full step: {scored:?}"
+            );
+            assert!(
+                (scored[2] - 0.75).abs() < 1e-6,
+                "shallower holder keeps published matched/best scale: {scored:?}"
+            );
+            assert_eq!(scored[3], 0.5);
+        }
+    }
+    assert!(
+        saw_128_draw,
+        "expected at least one draw on 128-block depth"
+    );
+}
+
+/// Unstamped direct ZMQ polls (`LoadRow::mark_no_spill`) stay readable for KV
+/// pressure checks while falling back to local `in_flight` in the spill gate.
+#[test]
+fn unstamped_zmq_report_falls_back_to_local_in_flight_in_spill_gate() {
+    let now = 10_000_000;
+    let params = PrefixAffinityParams::default();
+    let kv = KvPressureParams {
+        ceiling: Some(0.9),
+        ..KvPressureParams::default()
+    };
+    let mut holder = with_report(candidate(0, 0, 8), 20, 20, 0, now - 100_000);
+    let load = holder.0.load.as_mut().expect("holder load");
+    load.mark_no_spill();
+    load.kv_usage_permille = 950;
+    load.active_kv_permille = 950;
+    load.live_rate = 1_000;
+
+    let pool = [
+        holder,
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 100_000),
+        with_report(candidate(2, 0, 0), 0, 0, 0, now - 100_000),
+    ];
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
+    let req = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        vec![1.0, 0.5, 0.5],
+        "holder keeps affinity when NO_SPILL excludes stale ZMQ counts and local in_flight is 0"
+    );
+
+    let (mut rows_vec, col_vec) = (rows(&pool), column(&pool));
+    rows_vec[0].in_flight = 20;
+    let mut front_out = [0.0; 3];
+    stage.score_front(
+        &RequestFacts {
+            now_micros: now,
+            affinity: &col_vec,
+            ..facts(16)
+        },
+        &rows_vec,
+        &[0, 1, 2],
+        &[0, 1, 2],
+        &mut front_out,
+    );
+    assert_eq!(
+        front_out,
+        [0.0, 0.5, 0.5],
+        "local in_flight still spills the holder when NO_SPILL suppresses reported counts"
+    );
+
+    let kv_stage = PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&kv), Some(16)));
+    assert_eq!(
+        scores(&kv_stage, &req, &pool),
+        vec![1.0, 1.0, 1.0],
+        "NO_SPILL row still triggers the fleet KV gate"
+    );
 }

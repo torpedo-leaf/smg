@@ -247,3 +247,45 @@ def test_ec_addresses_preserve_managed_global_rank_slots(monkeypatch, ranks):
     assert list(info.ec_zmq_addrs) == [
         f"tcp://127.0.0.1:{9000 + rank * 4}" if rank in ranks else "" for rank in range(2)
     ]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_get_server_info_reports_managed_dp_size(legacy):
+    """Report managed rank count separately from global data_parallel_size."""
+    descriptor = descriptor_pb2.FileDescriptorProto.FromString(
+        vllm_engine_pb2.DESCRIPTOR.serialized_pb
+    )
+    response = next(m for m in descriptor.message_type if m.name == "GetServerInfoResponse")
+    field = next((f for f in response.field if f.name == "managed_dp_size"), None)
+    if legacy and field is not None:
+        response.field.remove(field)
+    elif not legacy and field is None:
+        response.field.add(
+            name="managed_dp_size",
+            number=34,
+            label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
+            type=descriptor_pb2.FieldDescriptorProto.TYPE_INT32,
+        )
+    pool = descriptor_pool.DescriptorPool()
+    pool.AddSerializedFile(common_pb2.DESCRIPTOR.serialized_pb)
+    pool.Add(descriptor)
+    response_type = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("vllm.grpc.engine.GetServerInfoResponse")
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype="torch.float16", is_multimodal_model=False),
+        parallel_config=SimpleNamespace(data_parallel_size=4, tensor_parallel_size=1),
+    )
+    servicer = SimpleNamespace(
+        engine=SimpleNamespace(
+            vllm_config=config, logger_manager=SimpleNamespace(engine_indexes=[2, 3])
+        ),
+        _mm_processor=None,
+        _mm_encoder_budget=0,
+    )
+    info = asyncio.run(_server_info_method(response_type)(servicer, None, None))
+    assert info.data_parallel_size == 4
+    if legacy:
+        assert "managed_dp_size" not in info.DESCRIPTOR.fields_by_name
+    else:
+        assert info.managed_dp_size == 2

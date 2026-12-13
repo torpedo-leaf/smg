@@ -535,3 +535,56 @@ fn a_host_that_names_warming_rows_enters_the_stages_own_ruling() {
     let narrow = narrow.warm_up_rule().expect("the stage rules who warms");
     assert_eq!(named_by(&narrow, &fleet, NOW).0, Vec::<u32>::new());
 }
+
+/// View-configured `max_report_age_ms` applies across `WarmupSlice` `score` and
+/// `score_front`. A 1 s old overload report clears the 6 s cap and blocks
+/// slicing, while a 500 ms wrapper falls back to local load and slices.
+#[test]
+fn with_load_report_age_limit_applies_to_warmup_slice_score_and_front() {
+    use crate::stages::scorers::with_load_report_age_limit;
+
+    let mut pool = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    for (c, _) in pool.iter_mut().take(2) {
+        c.load = Some(LoadRow {
+            running: 2,
+            ..LoadRow::default()
+        });
+        c.load_sampled_at_micros = 9_900_000;
+    }
+    pool[2].0.load = Some(LoadRow {
+        running: 100,
+        ..LoadRow::default()
+    });
+    pool[2].0.load_sampled_at_micros = 9_000_000;
+
+    let rows = rows(&pool);
+    let col = column(&pool);
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        affinity: &col,
+        ..facts(16)
+    };
+    let slice = warmup(1.0, 0);
+    let mut unwrapped = [0.0; 3];
+    let (_, word) = slice.score_front(&req, &rows, &[0, 1, 2], &[0, 1, 2], &mut unwrapped);
+    assert_eq!(unwrapped, [1.0, 1.0, 1.0]);
+    assert_eq!(word, ScoreFront::Alike);
+
+    let wrapped = with_load_report_age_limit(warmup(1.0, 0), Some(500));
+    let mut wrapped_score = [0.0; 3];
+    wrapped.score(&req, &rows, &[0, 1, 2], &mut wrapped_score);
+    assert_eq!(
+        wrapped_score,
+        [0.0, 0.0, 1.0],
+        "score must reject 1 s old report under 500 ms limit"
+    );
+    let wrapped_front_stage = with_load_report_age_limit(warmup(1.0, 0), Some(500));
+    let mut wrapped_front = [0.0; 3];
+    let (_, wrapped_word) =
+        wrapped_front_stage.score_front(&req, &rows, &[0, 1, 2], &[0, 1, 2], &mut wrapped_front);
+    assert_eq!(
+        (wrapped_front, wrapped_word),
+        ([0.0, 0.0, 1.0], ScoreFront::At(1)),
+        "score_front must apply the same 500 ms report-age limit"
+    );
+}

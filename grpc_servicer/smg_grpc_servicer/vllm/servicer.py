@@ -1133,6 +1133,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             info.structural_tag_vocabulary = structural_tag_vocabulary(
                 str(view.structured_outputs.backend or "auto")
             )
+        if "managed_dp_size" in info.DESCRIPTOR.fields_by_name:
+            info.managed_dp_size = len(managed_ranks(self.engine))
         ec_config = getattr(self.engine.vllm_config, "ec_transfer_config", None)
         if "supports_ec_transfer" in info.DESCRIPTOR.fields_by_name:
             info.supports_ec_transfer = ec_config is not None

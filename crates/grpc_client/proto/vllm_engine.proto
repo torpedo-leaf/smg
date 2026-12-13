@@ -574,6 +574,11 @@ message GetServerInfoResponse {
   // for every other processor and for the Python servicer. Flattened into the
   // `mm_item_detail` worker label.
   bool mm_item_detail = 33;
+
+  // Number of DP ranks managed by this frontend (0 when unset or unknown;
+  // differs from cluster-wide `data_parallel_size` when multiple frontends
+  // split one DP group). Flattened into the `managed_dp_size` worker label.
+  int32 managed_dp_size = 34;
 }
 
 // =====================

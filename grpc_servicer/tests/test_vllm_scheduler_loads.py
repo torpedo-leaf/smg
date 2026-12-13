@@ -223,6 +223,18 @@ def test_cluster_size_does_not_invent_managed_global_ranks():
     assert loads.managed_ranks(e) == [0]
 
 
+def test_missing_rank_keeps_managed_rank_count_as_dp_rank_count():
+    """Partial snapshots report managed rank count instead of len(loads)."""
+    e = engine([NS(last_scheduler_stats_dict={2: stats(running=3)})], ranks=(2, 3))
+    unfiltered = loads.build_loads_response(e, pb.GetLoadsRequest())
+    assert [(item.dp_rank, item.num_running_reqs) for item in unfiltered.loads] == [(2, 3)]
+    assert unfiltered.dp_rank_count == 2
+
+    filtered_missing = loads.build_loads_response(e, pb.GetLoadsRequest(dp_rank=3))
+    assert not filtered_missing.loads
+    assert filtered_missing.dp_rank_count == 0
+
+
 def test_missing_tracker_omits_estimate_fields(dp4, monkeypatch):
     """Missing estimates stay absent before proto3 scalar defaults erase presence."""
     constructed_fields = []

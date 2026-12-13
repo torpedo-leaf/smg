@@ -121,15 +121,21 @@ A standalone service follows the same rule for a worker that it discovered itsel
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
 | `accounting_ttl_ms` | 0: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
-| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean load (requests in flight, or the larger of in-flight and reported running plus queued requests when fresh reports arrive). |
+| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean effective load (max of local in-flight and fresh reported running plus queued). |
 | `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root, rounded up, and 4 at the least. |
 | `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap; at 0 the match is not counted. |
 | `spill.uncached_credit` | `false` | With `true`, a send to a holder counts only its prompt's part outside the match, for `least-load`, the `sent.` terms of `least-cost` and `has-room`, and a stage its host [registers](extending.md#register-a-rust-stage). |
 
-A holder stops being preferred where its load passes both count spill bounds — `spill.rel` times the mean, and the mean plus the margin — or where its fresh waiting queue exceeds the pool's least backlog by more than the held prefix (at least 1,024 tokens, and at least one waiting request when only a queue depth is reported).
+A holder stops being preferred where its load passes both count bounds, `spill.rel` times the mean and the mean plus the margin.
+It also spills where its fresh waiting queue exceeds the pool's least backlog by more than the larger of its held prefix and 1,024 tokens.
+On a decode worker, a held prefix counts as none.
 At a mean load of 16 requests both count bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
-Fresh reports (at most 6 seconds old, or a profile's stricter `load_report_max_age_ms`) supply each worker's running and queued counts and waiting-queue tokens; workers without a fresh report fall back to local requests in flight.
 Load then decides where the request goes.
+
+Each worker's load is the larger of local requests in flight and fresh reported running plus queued requests.
+A report stays fresh for 6 seconds, or a stricter `view.max_report_age_ms`.
+A queue depth without token counts counts 1,024 tokens a request.
+Workers without a fresh complete report contribute only local requests in flight to the pool baseline.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
 The part that it counts is never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
@@ -242,7 +248,9 @@ view:
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }
@@ -255,8 +263,13 @@ Where no worker at all can take the request, it is placed as one that names no w
 A value with a byte other than a tab or printable ASCII names no worker, and its request is placed as one with no such header.
 
 A request with no such header is placed by its `x-smg-routing-key` header.
-With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
-With neither, every worker scores the same, and `best` picks one at random.
+While the binding steers, this session key keeps its overloaded owner among regular workers.
+With no session key, the ring uses the client's key from `x-forwarded-for`, or `cookie` where that is absent.
+If its owner is overloaded, a client key moves to the next free worker on the ring.
+With neither key, every eligible worker scores the same and `best` picks one at random.
+
+If every worker is overloaded, the binding steers client and keyless requests to a worker with the fewest requests in flight.
+
 [The request's key](policy-spec.md#the-requests-key) has the rules of each source.
 
 ## The `index` block

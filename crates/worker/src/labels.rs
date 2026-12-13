@@ -6,8 +6,9 @@ use std::collections::HashMap;
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
-    identity::basic::Worker,
-    worker::{ConnectionMode, RuntimeType},
+    identity::basic::{Worker, NIXL_CONNECTOR},
+    pd::encode::{encode_handoff, EncodeHandoff},
+    worker::{ConnectionMode, RuntimeType, WorkerType},
 };
 
 /// Which discovery provider owns the worker: `kubernetes`, `inference-pool`,
@@ -35,12 +36,86 @@ pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
 /// An absent label means none.
 pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";
 
+/// Parse routing width from `dp_size` and `attn_dp_size` labels: returns `Ok(None)`
+/// when neither label is present, or `Err` on non-positive / overflowing values.
+pub fn dp_size_from_labels(labels: &HashMap<String, String>) -> Result<Option<usize>, String> {
+    let width = |name: &str| {
+        labels
+            .get(name)
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid {name} in discovered metadata: {value}"))
+            })
+            .transpose()
+    };
+    let dp_size = width("dp_size")?;
+    let attn_dp_size = width("attn_dp_size")?;
+    if dp_size.is_none() && attn_dp_size.is_none() {
+        return Ok(None);
+    }
+    dp_size
+        .unwrap_or(1)
+        .checked_mul(attn_dp_size.unwrap_or(1))
+        .filter(|&width| width > 0)
+        .map(Some)
+        .ok_or_else(|| "DP sizes must be positive and their product must fit usize".to_string())
+}
+
+/// Parse load-report DP width for grouped workers: prefers `managed_dp_size`
+/// when present (local frontend subset of a cluster DP group) before falling
+/// back to [`dp_size_from_labels`].
+pub fn load_dp_size_from_labels(labels: &HashMap<String, String>) -> Result<Option<usize>, String> {
+    if let Some(raw) = labels.get("managed_dp_size") {
+        let width = raw
+            .parse::<usize>()
+            .map_err(|_| format!("invalid managed_dp_size in discovered metadata: {raw}"))?;
+        if width == 0 {
+            return Err("managed_dp_size must be positive".to_string());
+        }
+        return Ok(Some(width));
+    }
+    dp_size_from_labels(labels)
+}
+
+#[cfg(feature = "runtime")]
+pub fn cache_partition_fields(runtime: RuntimeType) -> &'static [&'static str] {
+    match runtime {
+        RuntimeType::Vllm => &["cache_salt"],
+        RuntimeType::Sglang => &["cache_salt", "extra_key"],
+        RuntimeType::Trtllm
+        | RuntimeType::Mlx
+        | RuntimeType::TokenSpeed
+        | RuntimeType::Unspecified
+        | RuntimeType::Generic
+        | RuntimeType::External => &[],
+    }
+}
+
+/// Whether the worker and its gRPC wire both pass the salt and the extra key, respectively.
+#[cfg(feature = "runtime")]
+pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
+    let spec = &worker.metadata().spec;
+    let Some(listed) = spec.labels.get(CACHE_PARTITION_FIELDS_LABEL) else {
+        return (false, false);
+    };
+    let carried = cache_partition_fields(spec.runtime_type);
+    let passes = |field: &str| {
+        carried.contains(&field) && listed.split(',').any(|name| name.trim() == field)
+    };
+    (passes("cache_salt"), passes("extra_key"))
+}
+
 /// The label that carries the media processor a worker advertises
 /// (`GetServerInfo.mm_processor`): how it processes the media a request
 /// hands it by reference. A worker with no such label processes none. The
 /// rule that reads it is `accepts_media_refs`, in a build with the worker's
 /// runtime.
 pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
+/// `true` where the worker applies a reference's pixel limit and frame rate.
+pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
+/// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
+pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
 
 /// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own
 /// media pipeline in place of the engine's processor (`runs_gateway_pipeline`
@@ -48,6 +123,57 @@ pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
 /// anchor exactly as the gateway would, and takes image and video references,
 /// never audio.
 pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
+
+/// Only vLLM counts: the SGLang wire carries a reference's URL alone.
+#[cfg(feature = "runtime")]
+fn applies_option(worker: &dyn Worker, label: &str) -> bool {
+    let spec = &worker.metadata().spec;
+    spec.runtime_type == RuntimeType::Vllm
+        && spec.labels.get(label).is_some_and(|value| value == "true")
+}
+
+#[cfg(feature = "runtime")]
+pub fn worker_applies_hints(worker: &dyn Worker) -> bool {
+    applies_option(worker, MM_ITEM_HINTS_LABEL)
+}
+
+#[cfg(feature = "runtime")]
+pub fn worker_applies_detail(worker: &dyn Worker) -> bool {
+    applies_option(worker, MM_ITEM_DETAIL_LABEL)
+}
+
+/// Prepared inputs carry detail independently of direct media references.
+#[cfg(feature = "runtime")]
+pub fn worker_takes_item_detail(worker: &dyn Worker) -> bool {
+    worker_applies_detail(worker)
+        || (*worker.worker_type() == WorkerType::Encode
+            && encode_handoff(worker.metadata().spec.runtime_type)
+                == Some(EncodeHandoff::PreparedInput))
+}
+
+/// Only a `supports_vision=false` label says so: an absent label reads as vision-capable.
+#[cfg(feature = "runtime")]
+pub fn worker_language_model_only(worker: &dyn Worker) -> bool {
+    worker
+        .metadata()
+        .spec
+        .labels
+        .get(SUPPORTS_VISION_LABEL)
+        .is_some_and(|value| value == "false")
+}
+
+#[cfg(feature = "runtime")]
+pub fn decode_takes_media_identity(worker: &dyn Worker) -> bool {
+    worker.metadata().spec.runtime_type == RuntimeType::Vllm && worker_language_model_only(worker)
+}
+
+/// A NIXL handoff always asks the prefill for the media identity. A Mooncake pair asks only when
+/// its prefill has an engine id, which a decode cannot answer for.
+#[cfg(feature = "runtime")]
+pub fn worker_takes_stripped_refs_side(worker: &dyn Worker) -> bool {
+    decode_takes_media_identity(worker)
+        && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_CONNECTOR)
+}
 
 /// Whether `worker` can fetch and process media references itself: a worker
 /// on the gRPC wire whose [`MM_PROCESSOR_LABEL`] says so, by its runtime's
@@ -259,5 +385,30 @@ mod tests {
             labels,
             kept.map(|(key, value)| (key.to_string(), value.to_string()))
         );
+    }
+
+    #[test]
+    fn load_dp_size_prefers_positive_managed_dp_size_over_global_dp_labels() {
+        use std::collections::HashMap;
+
+        use super::load_dp_size_from_labels;
+
+        let subset = HashMap::from([
+            ("dp_size".to_string(), "4".to_string()),
+            ("managed_dp_size".to_string(), "2".to_string()),
+        ]);
+        assert_eq!(load_dp_size_from_labels(&subset), Ok(Some(2)));
+
+        let fallback = HashMap::from([
+            ("dp_size".to_string(), "2".to_string()),
+            ("attn_dp_size".to_string(), "2".to_string()),
+        ]);
+        assert_eq!(load_dp_size_from_labels(&fallback), Ok(Some(4)));
+
+        let zero = HashMap::from([("managed_dp_size".to_string(), "0".to_string())]);
+        assert!(load_dp_size_from_labels(&zero).is_err());
+
+        let invalid = HashMap::from([("managed_dp_size".to_string(), "abc".to_string())]);
+        assert!(load_dp_size_from_labels(&invalid).is_err());
     }
 }

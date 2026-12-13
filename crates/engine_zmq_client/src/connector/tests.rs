@@ -826,6 +826,140 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
     let _next = unpinned_request_lands_on(&client, &mut engines[0], "next").await;
 }
 
+#[tokio::test]
+async fn load_observation_timestamps_track_batches_confirmed_idle_and_local_aborts() {
+    let (client, mut engine, _ns) = connect().await;
+
+    // Step 1: In-flight backend batch stamps `sampled_at` once and does not fake-refresh on repeat reads.
+    let mut s1 = client.submit(request_for("req-1", 0)).await.unwrap();
+    engine.recv_request().await.unwrap();
+    let step1 = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "req-1".into(),
+            new_token_ids: vec![1],
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step1).unwrap())])
+        .await
+        .unwrap();
+    assert!(s1.next().await.is_some());
+    let sample1 = client.engine_load_sampled(0).expect("batch sampled");
+    let t1 = sample1.sampled_at.expect("batch timestamp");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        client.engine_load_sampled(0).unwrap().sampled_at,
+        Some(t1),
+        "in-flight observation timestamp must stay anchored to the last route_batch"
+    );
+
+    // Step 2: Backend-confirmed idle drain keeps idle zeros fresh across subsequent polls,
+    // and a late racing abort for the already-retired id must not clear idle confirmation.
+    let done1 = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        finished_requests: Some(std::collections::BTreeSet::from(["req-1".to_string()])),
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&done1).unwrap())])
+        .await
+        .unwrap();
+    while s1.next().await.is_some() {}
+    client
+        .abort(&engines_id(&client, 0), "req-1")
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    let idle_a = client.engine_load_sampled(0).expect("confirmed idle");
+    assert_eq!((idle_a.load.num_running, idle_a.load.num_waiting), (0, 0));
+    let t_idle_a = idle_a.sampled_at.expect("confirmed idle timestamp");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t_idle_b = client
+        .engine_load_sampled(0)
+        .expect("confirmed idle later")
+        .sampled_at
+        .expect("confirmed idle later timestamp");
+    assert!(
+        t_idle_b > t_idle_a,
+        "backend-confirmed idle zeros stay fresh across idle gaps"
+    );
+
+    // Step 3: Submitting `req-2` disarms `confirmed_idle`; a local abort before backend reply
+    // zeroes queue counts for routing while clearing `sampled_at` so poll readers mark `NO_SPILL`.
+    let s2 = client.submit(request_for("req-2", 0)).await.unwrap();
+    engine.recv_request().await.unwrap();
+    let pending_a = client
+        .engine_load_sampled(0)
+        .expect("pending after submit")
+        .sampled_at
+        .expect("last idle confirmation remains bounded");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        client.engine_load_sampled(0).unwrap().sampled_at,
+        Some(pending_a),
+        "new submission disarms idle freshness until backend confirms"
+    );
+
+    client
+        .abort(&engines_id(&client, 0), "req-2")
+        .await
+        .unwrap();
+    drop(s2);
+    engine.recv().await.unwrap();
+    engine.recv().await.unwrap();
+    let aborted = client.engine_load_sampled(0).expect("locally zeroed");
+    assert_eq!((aborted.load.num_running, aborted.load.num_waiting), (0, 0));
+    assert_eq!(
+        aborted.sampled_at, None,
+        "local abort to empty must clear observation timestamp instead of minting fresh zeros"
+    );
+
+    // Step 4: Backend abort-ack batch with pre-commit `num_running_reqs: 1` retiring the
+    // locally aborted request still clears rank load to `(0, 0)` and restores a real timestamp.
+    let step_recovered = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        finished_requests: Some(std::collections::BTreeSet::from(["req-2".to_string()])),
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step_recovered).unwrap())])
+        .await
+        .unwrap();
+    let recovered = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some(sample) = client
+                .engine_load_sampled(0)
+                .filter(|sample| sample.sampled_at.is_some())
+            {
+                return sample;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("subsequent backend batch restores observation timestamp");
+    assert_eq!(
+        (recovered.load.num_running, recovered.load.num_waiting),
+        (0, 0),
+        "backend-confirmed retirement after local abort must reset pre-commit running count to 0"
+    );
+}
+
 /// The step's finished set is the union of the out-of-band finished list
 /// and the terminal outputs. A finish the engine reports out of band alone,
 /// with no output for the request in the step, ends the request's stream

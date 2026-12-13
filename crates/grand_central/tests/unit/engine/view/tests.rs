@@ -161,6 +161,10 @@ fn a_candidate_rows_fields_take_107_bytes() {
         engine,
     );
     assert_eq!(ends.into_iter().max(), Some(107));
+    let load_off = std::mem::offset_of!(Candidate, load);
+    assert!(load_off + 20 <= 64);
+    assert_eq!((load_off + 20) % 16, 0);
+    assert!(std::mem::offset_of!(LoadRow, partial_ranks) < 20);
 }
 
 /// A request's size in blocks is its tokens over its block size: the size

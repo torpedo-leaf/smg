@@ -1480,3 +1480,26 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+#[tokio::test]
+async fn load_dp_size_zero_is_refused() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let service = make_service(registry);
+    let mut spec = worker_spec("grpc://10.0.0.10:50051");
+    spec.load_dp_size = Some(0);
+    let err = service
+        .create_worker(spec)
+        .await
+        .expect_err("zero load_dp_size");
+    assert!(matches!(err, WorkerServiceError::BadRequest { .. }));
+
+    let mut invalid_label_spec = worker_spec("grpc://10.0.0.11:50051");
+    invalid_label_spec
+        .labels
+        .insert("managed_dp_size".to_string(), "0".to_string());
+    let err = service
+        .create_worker(invalid_label_spec)
+        .await
+        .expect_err("zero managed_dp_size label");
+    assert!(matches!(err, WorkerServiceError::BadRequest { .. }));
+}

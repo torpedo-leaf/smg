@@ -72,7 +72,7 @@ const MAX_LABEL_VALUE_BYTES: usize = 4096;
 /// 65535); any other value is read as "not reported", silently.
 const WINDOW_LABELS: [&str; 2] = ["max_running_requests", "max_num_seqs"];
 /// Labels the routers read as a positive count.
-const COUNT_LABELS: [&str; 1] = ["dp_size"];
+const COUNT_LABELS: [&str; 2] = ["dp_size", "managed_dp_size"];
 /// Labels the routers read as a boolean, spelled `"true"` or `"false"`; any
 /// other spelling is read as unset, silently.
 const BOOLEAN_LABELS: [&str; 2] = ["supports_vision", "realtime"];
@@ -193,6 +193,9 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
         return Err(bad_request(
             "bootstrap_port must be a port from 1 to 65535".to_string(),
         ));
+    }
+    if spec.load_dp_size == Some(0) {
+        return Err(bad_request("load_dp_size must be at least 1".to_string()));
     }
     match (spec.dp_rank, spec.dp_size) {
         (Some(_), None) => Err(bad_request(

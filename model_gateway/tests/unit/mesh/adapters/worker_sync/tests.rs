@@ -1929,3 +1929,41 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
     assert_ne!(tree_keys[1], tree_keys[2]);
     assert_eq!(tree_keys[2], model_id);
 }
+
+#[tokio::test]
+async fn grouped_worker_preserves_load_dp_size_across_mesh_without_rank_pinning() {
+    use smg_worker::worker::ConnectionMode;
+
+    let mesh = MeshKV::new("node-a".into());
+    let ns = worker_namespace(&mesh);
+    let pub_reg = Arc::new(WorkerRegistry::new());
+    let pub_adapter = adapter_as(Arc::clone(&ns), Arc::clone(&pub_reg), "node-a");
+    let sub_reg = Arc::new(WorkerRegistry::new());
+    let sub_adapter = adapter_as(Arc::clone(&ns), Arc::clone(&sub_reg), "node-b");
+    pub_adapter.start();
+    sub_adapter.start();
+
+    let url = "grpc://10.0.0.42:50051";
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .group_dp_size(Some(4))
+            .build(),
+    );
+    assert_eq!(worker.dp_size(), None);
+    assert_eq!(worker.load_dp_size(), Some(4));
+
+    let id = pub_reg.register(Arc::clone(&worker)).unwrap();
+    worker.set_status(WorkerStatus::Ready);
+    assert!(
+        wait_for(|| sub_reg.get_by_url(url).is_some()).await,
+        "grouped gRPC worker must sync across worker_sync"
+    );
+
+    let imported = sub_reg.get_by_url(url).unwrap();
+    assert_eq!(sub_reg.origin_of(&id), Some(WorkerOrigin::Mesh));
+    assert_eq!(imported.dp_rank(), None);
+    assert_eq!(imported.dp_size(), None);
+    assert_eq!(imported.load_dp_size(), Some(4));
+}

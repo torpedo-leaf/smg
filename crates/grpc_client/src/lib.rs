@@ -634,6 +634,7 @@ macro_rules! impl_rank_load_conversions {
                     dp_rank_count: resp.dp_rank_count,
                     loads: resp.loads.into_iter().map(Into::into).collect(),
                     aggregate: None,
+                    whole_worker_aggregate: false,
                     sampled_at: None,
                 }
             }

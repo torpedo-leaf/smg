@@ -101,6 +101,23 @@ pub(crate) trait ReadsLoad: Scorer {
         self.score_front_with(facts, candidates, kept, asked, out, |row| cutoff.load(row))
     }
 
+    /// As [`Self::score_front_with_cutoff`], handing the configured age limit in
+    /// milliseconds so stages whose front fast path does not read reports
+    /// skip constructing a cutoff timestamp.
+    #[inline(always)]
+    fn score_front_within(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        asked: &[u32],
+        out: &mut [f32],
+        max_age_ms: u64,
+    ) -> (TieBand, ScoreFront) {
+        let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
+        self.score_front_with_cutoff(facts, candidates, kept, asked, out, cutoff)
+    }
+
     /// As [`Self::said_with`], handing the stage the configured report-age
     /// `cutoff`.
     fn said_with_cutoff(
@@ -204,9 +221,8 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         asked: &[u32],
         out: &mut [f32],
     ) -> (TieBand, ScoreFront) {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
         self.stage
-            .score_front_with_cutoff(facts, candidates, kept, asked, out, cutoff)
+            .score_front_within(facts, candidates, kept, asked, out, self.max_age_ms)
     }
 
     fn load_report_max_age_ms(&self) -> Option<u64> {

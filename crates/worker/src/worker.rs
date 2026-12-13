@@ -835,6 +835,11 @@ pub struct WorkerSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dp_size: Option<usize>,
 
+    /// Expected DP rank count for load-report completeness when `dp_size` is
+    /// cleared on an unpinned grouped worker (never enables rank pinning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_dp_size: Option<usize>,
+
     /// KV connector type (e.g. "MooncakeConnector", "NixlConnector").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_connector: Option<String>,
@@ -944,6 +949,7 @@ impl std::fmt::Debug for WorkerSpec {
             dp_base_url,
             dp_rank,
             dp_size,
+            load_dp_size,
             kv_connector,
             kv_role,
             kv_engine_id,
@@ -990,6 +996,7 @@ impl std::fmt::Debug for WorkerSpec {
             )
             .field("dp_rank", dp_rank)
             .field("dp_size", dp_size)
+            .field("load_dp_size", load_dp_size)
             .field("kv_connector", kv_connector)
             .field("kv_role", kv_role)
             .field("kv_engine_id", kv_engine_id)
@@ -1028,6 +1035,7 @@ impl WorkerSpec {
             dp_base_url: None,
             dp_rank: None,
             dp_size: None,
+            load_dp_size: None,
             kv_connector: None,
             kv_role: None,
             kv_engine_id: None,
@@ -2093,6 +2101,12 @@ pub struct WorkerLoadResponse {
     pub loads: Vec<SchedulerLoadSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<EngineAggregateMetricsSnapshot>,
+    /// Whether this single-row response came from scraping backend `/metrics`
+    /// (which aggregates across every DP rank of the worker).
+    /// Not serialized: set locally when scraping gauges.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub whole_worker_aggregate: bool,
     /// When the engine's state behind this report was sampled, on the
     /// gateway's clock: the poll's receipt, or a pushed record's receipt
     /// less its age and the one-way latency. A policy that books in-flight
@@ -2116,6 +2130,7 @@ impl WorkerLoadResponse {
             let rank = i32::try_from(rank).ok()?;
             self.loads.retain(|load| load.dp_rank == rank);
             self.aggregate = None;
+            self.whole_worker_aggregate = false;
             self.dp_rank_count = i32::try_from(self.loads.len()).ok()?;
         }
         if self.loads.is_empty() {
@@ -3163,6 +3178,6 @@ mod debug_tests {
             .filter_map(|line| line.strip_prefix("    "))
             .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
             .count();
-        assert_eq!(field_count, 30);
+        assert_eq!(field_count, 31);
     }
 }

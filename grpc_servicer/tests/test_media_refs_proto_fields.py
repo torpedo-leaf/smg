@@ -75,6 +75,8 @@ class TestGetServerInfoResponseMediaFields:
             assert fields["mm_item_hints"].number == 32
         if "mm_item_detail" in fields:
             assert fields["mm_item_detail"].number == 33
+        if "managed_dp_size" in fields:
+            assert fields["managed_dp_size"].number == 34
 
     def test_empty_by_default(self):
         info = vllm_engine_pb2.GetServerInfoResponse()

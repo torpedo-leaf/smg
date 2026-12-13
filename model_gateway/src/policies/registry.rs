@@ -46,7 +46,6 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
-    middleware::scheduler::{state::settings_for_runtime, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
@@ -582,17 +581,8 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // A later spec can read priority bands even if the startup spec does not.
         if decides {
-            match settings_for_runtime(config) {
-                Ok(settings) => {
-                    let classes = StaticTenantPolicyResolver::from_settings(&settings);
-                    registry.callers.set_classes(classes);
-                }
-                Err(error) => warn!(
-                    "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
-                ),
-            }
+            registry.callers = Arc::new(Callers::from_config(config));
         }
         // The pairing word in force is that spec's too: the engine answers
         // it there. A pair under no address reads the field it always
@@ -1069,8 +1059,8 @@ impl PolicyRegistry {
     }
 
     /// What a route states of a request's caller where Grand Central
-    /// decides: the caller's tenant and its priority band, each where the
-    /// spec in force reads it ([`Callers::states`]).
+    /// decides: the caller's tenant, where the spec in force reads it
+    /// ([`Callers::states`]).
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers
@@ -1169,8 +1159,16 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
+        // What the next spec reads of a caller joins the word ahead of the
+        // put. A request whose facts are built from here to the word's
+        // refresh states each fact that either spec reads: it does not
+        // meet the new spec without its tenant, which would take the cap
+        // of `"*"`. One whose facts were built ahead of this row states
+        // what the old spec read.
+        self.callers.read_spec_too(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
+            self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
         workers.publish_again();

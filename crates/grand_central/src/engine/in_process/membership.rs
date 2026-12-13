@@ -224,7 +224,7 @@ impl Joined {
             address: worker.url().into(),
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
-            ranks: stated_ranks(spec),
+            ranks: stated_ranks(worker),
             told: RefCell::default(),
         }
     }

@@ -520,3 +520,35 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
         );
     }
 }
+
+#[test]
+fn complete_grouped_grpc_report_preserves_signal_cells() {
+    let spec = by_signals(true);
+    let clock = DecisionClock::new();
+    let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+        <BasicWorkerBuilder>::new("grpc://engine:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .group_dp_size(Some(2))
+            .build(),
+    )];
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let sampled_at = Instant::now();
+    let mut rank1 = one_rank_load(0, 0.1, 1_000.0).loads.pop().expect("rank0");
+    rank1.dp_rank = 1;
+    rank1.num_used_tokens = 250;
+    rank1.max_total_num_tokens = 1_000;
+    let mut report = one_rank_load(0, 0.1, 1_000.0);
+    report.dp_rank_count = 2;
+    report.sampled_at = Some(sampled_at);
+    report.loads[0].num_used_tokens = 150;
+    report.loads[0].max_total_num_tokens = 1_000;
+    report.loads.push(rank1);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(workers[0].url().to_owned(), report)]);
+    let live = Live::at(spec.engine(), &clock, sampled_at, Some(&loads), None);
+    let lent = pool.cells(&workers, &live).expect("held cells");
+    let row = lent.cells().expect("cells").row(0).expect("worker row");
+    assert!(
+        !row[0].is_none() && !row[1].is_none(),
+        "complete 2-rank report for grouped gRPC worker must populate signal cells"
+    );
+}

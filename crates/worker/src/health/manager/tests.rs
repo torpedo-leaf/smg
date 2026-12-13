@@ -3329,6 +3329,7 @@ fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
         version: "engine-test".to_string(),
         dp_rank_count: loads.len() as i32,
         aggregate: None,
+        whole_worker_aggregate: false,
         loads,
         sampled_at: None,
     }

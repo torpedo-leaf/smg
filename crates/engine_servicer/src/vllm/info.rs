@@ -154,6 +154,7 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
         uptime_seconds: state.shared.started.elapsed().as_secs_f64(),
         server_type: SERVER_TYPE.to_string(),
         data_parallel_size,
+        managed_dp_size: data_parallel_size,
         kv_connector: model.kv_connector.clone(),
         kv_role: model.kv_role.clone(),
         kv_engine_id: model.kv_engine_id.clone(),

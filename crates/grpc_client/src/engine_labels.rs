@@ -394,6 +394,28 @@ mod tests {
         assert!(!text_only.contains_key("mm_encoder_budget"));
     }
 
+    #[test]
+    fn vllm_managed_dp_size_flattens_when_positive() {
+        let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
+            data_parallel_size: 4,
+            managed_dp_size: 2,
+            ..Default::default()
+        }));
+        let labels = info.to_labels();
+        assert_eq!(
+            labels.get("data_parallel_size").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(labels.get("managed_dp_size").map(String::as_str), Some("2"));
+
+        let unset = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
+            data_parallel_size: 4,
+            ..Default::default()
+        }))
+        .to_labels();
+        assert!(!unset.contains_key("managed_dp_size"));
+    }
+
     /// A servicer's reasoning-parser facts flatten into the
     /// `engine_reasoning_parser` and `constrained_decoding_start` labels the
     /// forced tool-call grammar is shaped by, and never into

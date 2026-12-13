@@ -147,6 +147,7 @@ fn resident_tokens_are_counted_only_when_every_rank_sends_them() {
     assert_eq!((row.resident_tokens, row.resident_counted), (0, false));
     assert_eq!(one_missing.total_resident_tokens(), None);
     let no_rank = load_row(&report(vec![]), Role::Single, now, now, SignalSource::Poll);
+    assert!(!no_rank.is_complete() && no_rank.partial_ranks != 0);
     assert_eq!(
         (no_rank.resident_tokens, no_rank.resident_counted),
         (0, false)

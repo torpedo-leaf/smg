@@ -2183,6 +2183,7 @@ impl WorkerManager {
             version: version.to_string(),
             dp_rank_count: loads.len() as i32,
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
+            whole_worker_aggregate: false,
             loads,
             sampled_at: None,
         }

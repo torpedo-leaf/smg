@@ -807,6 +807,25 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().dp_size()
     }
 
+    /// Expected DP rank count for load-report completeness: returns
+    /// [`Self::dp_size`] when set, otherwise falls back on unpinned grouped
+    /// workers to `managed_dp_size` / `dp_size` / `attn_dp_size` labels or
+    /// `spec.load_dp_size`.
+    fn load_dp_size(&self) -> Option<usize> {
+        self.dp_size().or_else(|| {
+            self.dp_rank()
+                .is_none()
+                .then(|| {
+                    crate::labels::load_dp_size_from_labels(&self.metadata().spec.labels)
+                        .ok()
+                        .flatten()
+                        .or(self.metadata().spec.load_dp_size)
+                        .filter(|&width| width > 0)
+                })
+                .flatten()
+        })
+    }
+
     /// The KV transfer engine id the worker's engine currently reports: the
     /// spec's, unless a recovery re-read it (see
     /// [`Self::refresh_kv_engine_id`]). A PD handoff must be minted for the
@@ -1222,6 +1241,12 @@ pub struct BasicWorker {
     pub resilience: ResolvedResilience,
     /// The status sets of `resilience` as bit tables, made with them.
     pub(crate) status_tables: StatusTables,
+    /// Explicit group width captured at registration before grouped non-prefill
+    /// workers clear `spec.dp_size` (e.g., grouped gRPC `config.dp_size`).
+    pub(crate) explicit_group_dp_size: Option<usize>,
+    /// Pre-resolved expected DP rank count for load-report completeness when
+    /// `metadata.spec.dp_size` is `None`.
+    pub(crate) resolved_load_dp_size: Option<usize>,
     /// Request-completion observer, installed by the policy registry; shared
     /// by clones so a DP-rank view reports to the same sink.
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
@@ -1256,6 +1281,8 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            explicit_group_dp_size: self.explicit_group_dp_size,
+            resolved_load_dp_size: self.resolved_load_dp_size,
         }
     }
 }
@@ -1761,6 +1788,10 @@ impl Worker for BasicWorker {
 
     fn url(&self) -> &str {
         &self.metadata.spec.url
+    }
+
+    fn load_dp_size(&self) -> Option<usize> {
+        self.dp_size().or(self.resolved_load_dp_size)
     }
 
     fn http_base_url(&self) -> &str {
