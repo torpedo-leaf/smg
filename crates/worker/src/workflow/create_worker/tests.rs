@@ -5,7 +5,7 @@ use wfaas::WorkflowInstanceId;
 use super::*;
 use crate::{
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
-    identity::basic::BasicWorker,
+    identity::{basic::BasicWorker, metadata::WorkerMetadata},
     jobs::WorkerJobAsker,
     settings::RetryConfig,
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
@@ -1435,6 +1435,56 @@ fn a_per_rank_window_and_an_unexpanded_worker_keep_their_labels() {
     ]);
     assert_eq!(discovered(&attention, None), attention);
     assert_eq!(discovered(&attention, Some((0, 1))), attention);
+
+    // An `attn_dp_size` published without `max_num_seqs` (such as a TokenSpeed
+    // ZMQ link omitting its running window) leaves rank labels intact without
+    // fabricating a window, leaves hand-set windows untouched, and agrees with
+    // `WorkerMetadata::resolve_attention_dp_width`.
+    let no_window = labels_of(&[("attn_dp_size", "4")]);
+    assert_eq!(discovered(&no_window, Some((2, 4))), no_window);
+    assert_eq!(
+        report_for_rank(&no_window, Some((2, 4)), &no_window),
+        no_window
+    );
+    let by_hand = labels_of(&[("max_num_seqs", "64")]);
+    let merged = merge_labels(&no_window, &by_hand);
+    assert_eq!(labels_for_rank(&merged, Some((2, 4)), &by_hand), merged);
+
+    for (labels, dp_size, expected_window, expected_meta) in [
+        (
+            labels_of(&[("attn_dp_size", "4")]),
+            Some(8),
+            Some(4),
+            Some(4),
+        ),
+        (
+            labels_of(&[("enable_dp_attention", "true")]),
+            Some(4),
+            Some(4),
+            Some(4),
+        ),
+        (
+            labels_of(&[("enable_dp_attention", "true")]),
+            None,
+            Some(4),
+            Some(0),
+        ),
+        (
+            labels_of(&[("enable_dp_attention", "True")]),
+            Some(4),
+            None,
+            None,
+        ),
+    ] {
+        let mut spec = WorkerSpec::new("http://w:8000");
+        spec.dp_size = dp_size;
+        spec.labels = labels.clone();
+        assert_eq!(attention_dp_width(&labels, 4), expected_window);
+        assert_eq!(
+            WorkerMetadata::resolve_attention_dp_width(&spec),
+            expected_meta
+        );
+    }
 }
 
 /// A configured or discovered `constrained_decoding` label must name a

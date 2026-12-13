@@ -551,3 +551,175 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         [value("kv_tokens_used", "tokens", 0.0, 50)]
     );
 }
+
+#[test]
+fn active_kv_tokens_and_dp_width_options_cover_verified_partial_and_attention_dp_reports() {
+    let now = Instant::now();
+    let dp_rank = |id: i32, capacity: i32, usage: f64, active: Option<f64>| SchedulerLoadSnapshot {
+        dp_rank: id,
+        num_running_reqs: 1,
+        max_total_num_tokens: capacity,
+        token_usage: usage,
+        active_token_usage: active,
+        ..Default::default()
+    };
+
+    // Verified 2-rank report sums active KV tokens and records `dp_ranks = 2`.
+    let verified = report(vec![
+        dp_rank(0, 100_000, 0.60, Some(0.50)),
+        dp_rank(1, 100_000, 0.70, Some(0.0)),
+    ]);
+    let row = load_row(&verified, Role::Decode, now, now, SignalSource::Poll);
+    assert!(row.active_kv_tokens_counted && !row.active_kv_invalid);
+    assert_eq!(
+        (row.active_kv_tokens, row.dp_ranks, row.attn_dp_width),
+        (50_000, 2, 1)
+    );
+
+    // Ratio-only, unverified, partial, and duplicate-rank reports omit active KV counts.
+    let ratio_only = report(vec![dp_rank(0, 0, 0.50, None)]);
+    let mut unverified = verified.clone();
+    unverified.dp_rank_count_unverified = true;
+    let mut partial = verified.clone();
+    partial.loads.pop();
+    let duplicate = report(vec![
+        dp_rank(0, 100_000, 0.50, None),
+        dp_rank(0, 100_000, 0.50, None),
+    ]);
+    for (bad, expected_ranks) in [
+        (&ratio_only, 1),
+        (&unverified, 0),
+        (&partial, 0),
+        (&duplicate, 0),
+    ] {
+        let r = load_row(bad, Role::Decode, now, now, SignalSource::Poll);
+        assert!(!r.active_kv_tokens_counted, "{bad:?}");
+        assert_eq!(
+            (r.active_kv_tokens, r.dp_ranks),
+            (0, expected_ranks),
+            "{bad:?}"
+        );
+    }
+
+    // `NaN` active ratio marks `active_kv_invalid` for decode NaN isolation.
+    let nan_rep = report(vec![dp_rank(0, 100_000, f64::NAN, None)]);
+    let nan_row = load_row(&nan_rep, Role::Decode, now, now, SignalSource::Poll);
+    assert!(nan_row.active_kv_invalid && !nan_row.active_kv_tokens_counted);
+
+    // `LoadRowOptions`: TokenSpeed opt-out and attention-DP divisors across
+    // grouped (`4 / 4`), rank-pinned (`1 / 4`), legacy `enable_dp_attention=true`
+    // (`Some(0)` -> `4 / 4`), and unverified grouped fallback (`1 / 1`).
+    let dp4 = report((0..4).map(|r| dp_rank(r, 50_000, 0.25, None)).collect());
+    let dp1 = report(vec![dp_rank(0, 50_000, 0.25, None)]);
+    for (rep, opts, expected_counted, expected_ranks, expected_attn) in [
+        (
+            &dp1,
+            LoadRowOptions {
+                disable_active_kv: true,
+                ..Default::default()
+            },
+            false,
+            1,
+            1,
+        ),
+        (
+            &dp4,
+            LoadRowOptions {
+                attention_dp_width: Some(4),
+                ..Default::default()
+            },
+            true,
+            4,
+            4,
+        ),
+        (
+            &dp1,
+            LoadRowOptions {
+                rank_pinned: true,
+                attention_dp_width: Some(4),
+                ..Default::default()
+            },
+            true,
+            1,
+            4,
+        ),
+        (
+            &dp4,
+            LoadRowOptions {
+                attention_dp_width: Some(0),
+                ..Default::default()
+            },
+            true,
+            4,
+            4,
+        ),
+        (
+            &unverified,
+            LoadRowOptions {
+                attention_dp_width: Some(4),
+                ..Default::default()
+            },
+            false,
+            0,
+            1,
+        ),
+    ] {
+        let r = load_row_with_options(rep, Role::Decode, opts, now, now, SignalSource::Poll);
+        assert_eq!(
+            (r.active_kv_tokens_counted, r.dp_ranks, r.attn_dp_width),
+            (expected_counted, expected_ranks, expected_attn),
+            "{opts:?}"
+        );
+    }
+
+    // Idle decode worker with retained prefix cache (`active_token_usage = Some(0.0)`)
+    // reports zero active KV tokens and zero active pressure.
+    let mut idle_retained = report(vec![dp_rank(0, 195_000, 0.70, Some(0.0))]);
+    idle_retained.loads[0].num_running_reqs = 0;
+    let idle_row = load_row(&idle_retained, Role::Decode, now, now, SignalSource::Poll);
+    assert!(idle_row.active_kv_tokens_counted);
+    assert_eq!(
+        (
+            idle_row.active_kv_tokens,
+            idle_row.active_kv_permille,
+            idle_row.kv_usage_permille,
+        ),
+        (0, 0, 700)
+    );
+
+    // Non-decode roles skip decode rank verification, active-KV summation, and
+    // attention-DP divisor calculation.
+    for non_decode in [Role::Prefill, Role::Single, Role::Encode] {
+        let r = load_row_with_options(
+            &dp4,
+            non_decode,
+            LoadRowOptions {
+                attention_dp_width: Some(4),
+                ..Default::default()
+            },
+            now,
+            now,
+            SignalSource::Poll,
+        );
+        let nan_non_decode = load_row_with_options(
+            &nan_rep,
+            non_decode,
+            LoadRowOptions::default(),
+            now,
+            now,
+            SignalSource::Poll,
+        );
+        assert_eq!(
+            (
+                r.active_kv_tokens,
+                r.active_kv_tokens_counted,
+                r.active_kv_invalid,
+                r.dp_ranks,
+                r.attn_dp_width,
+                nan_non_decode.active_kv_invalid,
+            ),
+            (0, false, false, 0, 1, false),
+            "{non_decode:?}"
+        );
+    }
+}

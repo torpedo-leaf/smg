@@ -320,6 +320,7 @@ fn reported_entry(
         max_total_num_tokens: capacity.max_total_num_tokens,
         max_running_requests: capacity.max_running_requests,
         token_usage: figures.usage,
+        active_token_usage: load.active_token_usage,
         utilization: figures.usage,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,

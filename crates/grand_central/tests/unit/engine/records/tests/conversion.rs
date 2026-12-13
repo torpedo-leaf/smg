@@ -494,6 +494,92 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 1);
 }
 
+/// Multi-rank pushed reports date `load_sampled_at_micros` by their oldest
+/// rank's sample, `TokenSpeed` decode workers opt out of active-KV counting,
+/// and rank-pinned attention-DP decode workers record `pinned_attn_dp_width`.
+#[test]
+fn tokenspeed_opt_out_pinned_attention_dp_and_report_age_match_classic() {
+    use smg_worker::{
+        identity::{basic::RuntimeType, builder::BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let t_old = Instant::now();
+    let t_new = t_old + Duration::from_millis(50);
+
+    let mut multi = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(t_new),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 45_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 45_000.0 / 200_000.0,
+                sampled_at: Some(t_old),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 200_000,
+                sampled_at: Some(t_new),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let sglang_worker = <BasicWorkerBuilder>::new("http://decode-sglang:8000")
+        .worker_type(WorkerType::Decode)
+        .build();
+    let (row, sampled_micros) = stated_report(
+        &multi,
+        t_new,
+        Role::Decode,
+        load_row_options(sglang_worker.metadata()),
+        &clock,
+    );
+    assert_eq!(sampled_micros, clock.micros(t_old));
+    assert!(row.active_kv_tokens_counted);
+    assert_eq!(
+        (row.active_kv_tokens, row.dp_ranks, row.attn_dp_width),
+        (45_000, 2, 1)
+    );
+
+    multi.loads.truncate(1);
+    multi.dp_rank_count = 1;
+    multi.loads[0].active_token_usage = Some(0.1);
+    let ts_worker = <BasicWorkerBuilder>::new("http://decode-ts:8000")
+        .worker_type(WorkerType::Decode)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .build();
+    let (ts_row, _) = stated_report(
+        &multi,
+        t_new,
+        Role::Decode,
+        load_row_options(ts_worker.metadata()),
+        &clock,
+    );
+    assert!(!ts_row.active_kv_tokens_counted);
+    assert_eq!(ts_row.active_kv_tokens, 0);
+
+    let pinned: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://decode-adp:8000")
+            .worker_type(WorkerType::Decode)
+            .dp_config(0, 4)
+            .label("attn_dp_size", "4")
+            .build(),
+    );
+    let pool = PoolRecords::new(std::slice::from_ref(&pinned), &spec, &clock);
+    let mut rows = Vec::new();
+    let live = Live::at(spec.engine(), &clock, t_new, None, None);
+    let (written, _) = pool.write(&[pinned], &live, &mut rows);
+    assert_eq!(written[0].pinned_attn_dp_width, 4);
+}
+
 #[test]
 fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let spec = applied("least_load");

@@ -4747,6 +4747,74 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// After an SGLang rank's last request finishes while prefix-cache blocks stay
+/// resident, both `GetLoads` polls and pushed `EngineLoad` records preserve
+/// `active_token_usage = Some(0.0)` while keeping the retained `token_usage`.
+#[tokio::test]
+async fn an_idle_sglang_rank_preserves_zero_active_token_usage_through_polls_and_pushes() {
+    let mut h = harness(model_info()).await;
+    let mut stream = h
+        .client
+        .generate(generate_request("idle-kv", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("idle-kv", vec![10], 1, None, Some((1, 0, 700, 1000))),
+    )
+    .await;
+    chunk(stream.message().bounded().await.unwrap().unwrap());
+    let busy = h
+        .client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!((busy.loads[0].token_usage - 0.7).abs() < 1e-9);
+    assert_eq!(busy.loads[0].active_token_usage, None);
+
+    send(
+        &mut h.engine_out,
+        &batch(
+            "idle-kv",
+            vec![11],
+            2,
+            Some("length"),
+            Some((1, 0, 700, 1000)),
+        ),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+
+    let idle = h
+        .client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (
+            idle.loads[0].num_running_reqs,
+            idle.loads[0].num_waiting_reqs
+        ),
+        (0, 0)
+    );
+    assert!((idle.loads[0].token_usage - 0.7).abs() < 1e-9);
+    assert_eq!(idle.loads[0].active_token_usage, Some(0.0));
+
+    let pushed = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed rank 0 record");
+    assert_eq!((pushed.running_requests, pushed.waiting_requests), (0, 0));
+    assert!((pushed.token_usage - 0.7).abs() < 1e-9);
+    assert_eq!(pushed.active_token_usage, Some(0.0));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {

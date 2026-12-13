@@ -1187,7 +1187,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                ll.wait_of(report, ll.owed_work(report, work, false), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1337,4 +1337,206 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     );
     assert_eq!(mixed_scores[0], 1.0);
     assert_eq!(mixed_scores[1], 1.0);
+}
+
+/// Decode `LeastLoad` floors running work at `active_kv_tokens` when all
+/// reporting decode candidates carry absolute active KV counts, preserves the
+/// `running * mean_prefill_tokens` floor for short prompts, scales drain rate
+/// by `dp_ranks / attn_dp_width` (and `pinned_attn_dp_width` when unreported),
+/// falls back uniformly beside ratio-only peers across `score` and `score_front`,
+/// and treats `active_kv_invalid` rows as missing without disabling active-KV
+/// pricing on healthy decode peers.
+#[test]
+fn decode_prices_active_kv_scales_dp_drain_and_isolates_invalid_or_ratio_only_rows() {
+    let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
+    let facts = RequestFacts::default();
+    let decode_cand = |id: u32, in_flight: u32, row: Option<LoadRow>, pinned_adp: u16| {
+        let mut c = candidate(id, in_flight);
+        c.role = Role::Decode;
+        c.pinned_attn_dp_width = pinned_adp;
+        c.load = row;
+        c.load_sampled_at_micros = 1_000;
+        c
+    };
+
+    // 1 long-context request (90k active KV) loses to 10 short requests (10 * 1024 > 5k KV).
+    let long_kv = decode_cand(
+        0,
+        1,
+        Some(LoadRow {
+            running: 1,
+            active_kv_tokens: 90_000,
+            active_kv_tokens_counted: true,
+            kv_usage_permille: 450,
+            active_kv_permille: 450,
+            dp_ranks: 1,
+            attn_dp_width: 1,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let short_many = decode_cand(
+        1,
+        10,
+        Some(LoadRow {
+            running: 10,
+            active_kv_tokens: 5_000,
+            active_kv_tokens_counted: true,
+            kv_usage_permille: 25,
+            active_kv_permille: 25,
+            dp_ranks: 1,
+            attn_dp_width: 1,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &[long_kv, short_many], &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "short_many must beat long_kv: {scores:?}"
+    );
+
+    // Mixed ratio-only decode peer (`active_kv_tokens_counted = false`) triggers
+    // uniform `running * p̄` fallback in both `score` and `score_front`: `long_kv`
+    // (`1 * 1024` + barrier(0.45) ≈ 0.635s) now beats `short_many` (`10 * 1024` ≈ 5.124s)!
+    let ratio_only = decode_cand(
+        2,
+        20,
+        Some(LoadRow {
+            running: 20,
+            active_kv_tokens_counted: false,
+            kv_usage_permille: 500,
+            active_kv_permille: 500,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let mixed_pool = [long_kv, short_many, ratio_only];
+    let mut mixed_scores = [0.0f32; 3];
+    ll.score(&facts, &mixed_pool, &kept(3), &mut mixed_scores);
+    assert!(
+        mixed_scores[0] > mixed_scores[1],
+        "ratio-only peer triggers uniform running*mean fallback: {mixed_scores:?}"
+    );
+    let mut front_scores = [0.0f32; 2];
+    let (_, front_word) = ll.score_front(&facts, &mixed_pool, &kept(3), &[0, 1], &mut front_scores);
+    assert_eq!(front_word, ScoreFront::Unsaid);
+    assert!(front_scores[0] > front_scores[1], "{front_scores:?}");
+
+    // `active_kv_invalid` (NaN pressure) releases credit, scores as `PENDING`,
+    // answers `ScoreFront::Whole` on fronts, and keeps active-KV active on peers!
+    let invalid = decode_cand(
+        2,
+        1,
+        Some(LoadRow {
+            running: 1,
+            active_kv_invalid: true,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let nan_pool = [long_kv, short_many, invalid];
+    let mut nan_scores = [0.0f32; 3];
+    ll.score(&facts, &nan_pool, &kept(3), &mut nan_scores);
+    assert!(
+        nan_scores[1] > nan_scores[0],
+        "NaN peer must not disable active-KV pricing on healthy peers: {nan_scores:?}"
+    );
+    let mut ask_nan = [0.0f32; 2];
+    assert_eq!(
+        ll.score_front(&facts, &nan_pool, &kept(3), &[1, 2], &mut ask_nan)
+            .1,
+        ScoreFront::Whole
+    );
+
+    // DP=2 (`dp_ranks=2, attn_dp_width=1` -> 4,000 tok/s), rank-pinned
+    // `attn_dp_width=4` (`1 / 4` -> 500 tok/s), and unreported rank-pinned
+    // `pinned_attn_dp_width=4` (`500 tok/s`) tie when work scales with capacity.
+    let dp2 = decode_cand(
+        0,
+        2,
+        Some(LoadRow {
+            running: 2,
+            active_kv_tokens: 40_000,
+            active_kv_tokens_counted: true,
+            dp_ranks: 2,
+            attn_dp_width: 1,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let pinned_reported = decode_cand(
+        1,
+        1,
+        Some(LoadRow {
+            running: 1,
+            active_kv_tokens: 5_000,
+            active_kv_tokens_counted: true,
+            dp_ranks: 1,
+            attn_dp_width: 4,
+            ..LoadRow::default()
+        }),
+        4,
+    );
+    let pinned_missing = decode_cand(2, 1, None, 4);
+    let mut dp_scores = [0.0f32; 3];
+    ll.score(
+        &facts,
+        &[dp2, pinned_reported, pinned_missing],
+        &kept(3),
+        &mut dp_scores,
+    );
+    assert_eq!(
+        (dp_scores[0], dp_scores[1], dp_scores[2]),
+        (1.0, 1.0, 0.0),
+        "40k/4000 == 5k/500 == 10s, while missing pinned adds 1024/500 = 2.048s: {dp_scores:?}"
+    );
+
+    // After the last request finishes while 70% prefix cache stays resident
+    // (`active_token_usage = Some(0.0)`), the idle worker has 0.0s expected
+    // wait and receives the top normalized score (1.0), beating a busy peer
+    // holding 10k active KV (0.0).
+    let idle_row = LoadRow {
+        running: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: true,
+        kv_usage_permille: 700,
+        active_kv_permille: 0,
+        dp_ranks: 1,
+        attn_dp_width: 1,
+        ..LoadRow::default()
+    };
+    assert_eq!(
+        ll.wait_of(
+            &idle_row,
+            ll.owed_work(&idle_row, 0.0, true),
+            ll.decode_drain_rate(&idle_row),
+        ),
+        0.0
+    );
+    let idle_retained = decode_cand(0, 0, Some(idle_row), 1);
+    let busy_peer = decode_cand(
+        1,
+        1,
+        Some(LoadRow {
+            running: 1,
+            active_kv_tokens: 10_000,
+            active_kv_tokens_counted: true,
+            kv_usage_permille: 100,
+            active_kv_permille: 100,
+            dp_ranks: 1,
+            attn_dp_width: 1,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let mut idle_scores = [0.0f32; 2];
+    ll.score(
+        &facts,
+        &[idle_retained, busy_peer],
+        &kept(2),
+        &mut idle_scores,
+    );
+    assert_eq!((idle_scores[0], idle_scores[1]), (1.0, 0.0));
 }
