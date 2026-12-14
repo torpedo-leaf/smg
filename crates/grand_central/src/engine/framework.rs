@@ -34,6 +34,8 @@ use super::{
     demands::Demands,
     records::{PoolRecords, RowWords},
 };
+#[cfg(feature = "in-process")]
+use crate::document::spec::ViewLists;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -11824,6 +11826,70 @@ impl Engine {
         let entry = self.resolve(model, Phase::Prefill);
         entry
             .is_some_and(|(entry, index, _)| entry.vetoed == AllVetoed::Steer && self.weighs(index))
+    }
+
+    /// Whether `model`'s active unconditional pair binding (`pd-pair` or `epd`)
+    /// steers an all-vetoed pool (`AllVetoed::Steer`), or `None` when no
+    /// unconditional pair binding matches `model`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pair_steers_all_vetoed(&self, model: &str) -> Option<bool> {
+        self.pair_entry(model)
+            .map(|entry| entry.vetoed == AllVetoed::Steer)
+    }
+
+    /// Whether `worker_labels` carries every label selector required by `model`'s
+    /// active pair binding (`pd-pair` or `epd`), or `true` when no binding
+    /// holds the model's pairs to labels.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pair_binding_admits_labels(
+        &self,
+        model: &str,
+        lists: &ViewLists,
+        worker_labels: &HashMap<String, String>,
+    ) -> bool {
+        let Some(mask) = self.labels_for(model, Phase::Prefill) else {
+            return true;
+        };
+        lists.carries_mask(mask, worker_labels)
+    }
+
+    /// Whether `row` passes the hard filters of `model`'s active `epd` encode
+    /// profile under `overload_lifted`, or `None` if no unconditional `epd`
+    /// encode profile governs `model`.
+    ///
+    /// Returns `Some(false)` when `overload_lifted` is requested on a binding
+    /// whose all-vetoed rule sheds (`AllVetoed::Shed`) rather than steers.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn encode_worker_open(
+        &self,
+        model: &str,
+        row: &Candidate,
+        overload_lifted: bool,
+    ) -> Option<bool> {
+        let entry = self.pair_entry(model)?;
+        let Plan::Epd { encode } = entry.binding.plan else {
+            return None;
+        };
+        if overload_lifted && entry.vetoed != AllVetoed::Steer {
+            return Some(false);
+        }
+        let profile = self.profiles.get(usize::from(encode))?;
+        let facts = RequestFacts {
+            model,
+            phase: Phase::Encode,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints {
+            overload_lifted,
+            ..Constraints::default()
+        };
+        Some(
+            profile
+                .filters
+                .iter()
+                .filter(|f| !f.soft())
+                .all(|f| f.keep(&facts, row, &cx)),
+        )
     }
 
     /// [`Self::states_head_places`] by the two profiles of

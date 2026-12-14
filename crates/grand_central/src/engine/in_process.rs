@@ -2005,6 +2005,57 @@ impl InProcess {
         self.with_spec(|spec| spec.engine().lifts_prefills(model))
     }
 
+    /// Whether `model`'s active unconditional pair binding (`pd-pair` or `epd`)
+    /// steers an all-vetoed pool (`true`) or sheds (`false`), or `None` when no
+    /// unconditional pair binding matches `model`.
+    #[must_use]
+    pub fn epd_steers_all_vetoed(&self, model: &str) -> Option<bool> {
+        self.with_spec(|spec| spec.engine().pair_steers_all_vetoed(model))
+    }
+
+    /// Whether `worker` carries every label selector required by `model`'s
+    /// active pair binding (`pd-pair` or `epd`), or `true` when no binding
+    /// holds the model's pairs to labels.
+    #[must_use]
+    pub fn epd_binding_admits_worker(&self, model: &str, worker: &dyn Worker) -> bool {
+        self.with_spec(|spec| {
+            spec.engine().pair_binding_admits_labels(
+                model,
+                spec.lists(),
+                &worker.metadata().spec.labels,
+            )
+        })
+    }
+
+    /// Whether `worker` passes the hard filters of `model`'s active `epd`
+    /// encode profile under `overload_lifted`, falling back to standard
+    /// overload-lifting availability when no unconditional `epd` binding
+    /// governs `model`.
+    #[must_use]
+    pub fn epd_encode_worker_open(
+        &self,
+        model: &str,
+        worker: &dyn Worker,
+        overload_lifted: bool,
+    ) -> bool {
+        let (health, in_flight) = super::records::object_stated(worker);
+        let row = Candidate {
+            health,
+            in_flight,
+            has_capacity: true,
+            has_room: true,
+            ..Candidate::default()
+        };
+        self.with_spec(|spec| {
+            spec.engine()
+                .encode_worker_open(model, &row, overload_lifted)
+        })
+        .unwrap_or_else(|| {
+            health.routable()
+                || (overload_lifted && health.overloaded && health.routable_ignoring_overload())
+        })
+    }
+
     /// The number of the document in force, which no other applied
     /// document of the process has. A list's value is made under it
     /// and read under it alone ([`Self::members_of`]). Read of the

@@ -85,6 +85,7 @@
 //! the list it last followed.
 
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     sync::{Arc, Weak},
     time::Duration,
@@ -105,6 +106,7 @@ use openai_protocol::{
 };
 use serde::Serialize;
 use serde_json::json;
+use smg_grand_central::engine::InProcess;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker, WorkerType},
     labels,
@@ -140,7 +142,7 @@ use crate::{
         },
         grpc::{
             common::stages::encoder_feeds,
-            multimodal::{mm_settings, models_without_media_processing},
+            multimodal::{encoder_takes_ref_handoff, mm_settings, models_without_media_processing},
         },
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
@@ -250,6 +252,7 @@ impl ModelReadiness {
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
         placement: EpdPlacementPolicy,
+        gc_engine: Option<&'static InProcess>,
         tokenizer_registered: &impl Fn(&str) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
@@ -306,7 +309,11 @@ impl ModelReadiness {
                 router_config.is_sglang_epd(),
                 has_encode_worker(),
                 workers,
-                placement,
+                EpdPolicyContext {
+                    model: &model,
+                    placement,
+                    engine: gc_engine,
+                },
             )
         {
             Some("no_compatible_epd_pipeline")
@@ -479,12 +486,14 @@ impl ProbeState {
         pairing: PdPairingMode,
         overload_shed: bool,
         engine_decides: bool,
+        mm_processing: MmProcessingMode,
     ) -> EpdPlacementPolicy {
         EpdPlacementPolicy {
             pairing,
             overload_shed,
             prefill_weighs_load: self.prefill_weighs_load(model, router_config),
             engine_decides,
+            mm_processing,
         }
     }
     /// Re-derive the readiness snapshot from live state.
@@ -652,9 +661,14 @@ impl ProbeState {
         // own recompute follows).
         let mut model_ids = worker_registry.get_models();
         model_ids.sort_unstable();
+        let gc_engine = self
+            .policies
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|policies| policies.engine());
         let pairing = self.pairing_in_force(router_config);
         let overload_shed = worker_registry.overload_shed_enabled();
-        let engine_decides = self.engine_decides(router_config);
+        let engine_decides = gc_engine.is_some() || self.engine_decides(router_config);
         let is_epd = matches!(router_config.mode, RoutingMode::EncodePrefillDecode { .. });
         let sglang_epd = router_config.is_sglang_epd();
         let mut epd_full_ready = false;
@@ -673,6 +687,7 @@ impl ProbeState {
                     pairing,
                     overload_shed,
                     engine_decides,
+                    mm_processing,
                 );
                 let entry = (!is_wildcard).then(|| {
                     ModelReadiness::derive(
@@ -680,6 +695,7 @@ impl ProbeState {
                         &of_model,
                         router_config,
                         placement,
+                        gc_engine,
                         &tokenizer_registered,
                     )
                 });
@@ -693,10 +709,17 @@ impl ProbeState {
                     let entry_ready = entry
                         .as_ref()
                         .map(|e| e.ready || e.reason == Some("tokenizer_not_ready"));
+                    let model_id = entry
+                        .as_ref()
+                        .map_or(UNKNOWN_MODEL_ID, |e| e.model.as_str());
                     accumulate_epd_model_readiness(
                         sglang_epd,
                         &of_model,
-                        placement,
+                        EpdPolicyContext {
+                            model: model_id,
+                            placement,
+                            engine: gc_engine,
+                        },
                         entry_ready,
                         &mut epd_full_ready,
                         &mut epd_text_only_ready,
@@ -1131,6 +1154,60 @@ pub(crate) struct EpdPlacementPolicy {
     pub overload_shed: bool,
     pub prefill_weighs_load: bool,
     pub engine_decides: bool,
+    pub mm_processing: MmProcessingMode,
+}
+
+/// Per-model readiness context bundling placement flags with the active
+/// Grand Central engine (when attached) so binding label selectors and active
+/// encode profile filters are evaluated directly against the live spec.
+#[derive(Clone, Copy)]
+struct EpdPolicyContext<'a> {
+    model: &'a str,
+    placement: EpdPlacementPolicy,
+    engine: Option<&'static InProcess>,
+}
+
+impl EpdPolicyContext<'_> {
+    fn binding_scoped_workers<'w>(
+        self,
+        workers: &'w [Arc<dyn Worker>],
+    ) -> Cow<'w, [Arc<dyn Worker>]> {
+        let Some(engine) = self.engine.filter(|_| self.placement.engine_decides) else {
+            return Cow::Borrowed(workers);
+        };
+        if workers
+            .iter()
+            .all(|worker| engine.epd_binding_admits_worker(self.model, worker.as_ref()))
+        {
+            return Cow::Borrowed(workers);
+        }
+        Cow::Owned(
+            workers
+                .iter()
+                .filter(|worker| engine.epd_binding_admits_worker(self.model, worker.as_ref()))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn encode_worker_open(self, worker: &dyn Worker, overload_lifted: bool) -> bool {
+        if let Some(engine) = self.engine.filter(|_| self.placement.engine_decides) {
+            return engine.epd_encode_worker_open(self.model, worker, overload_lifted);
+        }
+        worker_admitted(worker, overload_lifted)
+    }
+
+    fn effective_placement(self) -> EpdPlacementPolicy {
+        let overload_shed = self
+            .engine
+            .filter(|_| self.placement.engine_decides)
+            .and_then(|engine| engine.epd_steers_all_vetoed(self.model))
+            .map_or(self.placement.overload_shed, |steers| !steers);
+        EpdPlacementPolicy {
+            overload_shed,
+            ..self.placement
+        }
+    }
 }
 
 /// Filter `workers` belonging to `pool`.
@@ -1143,7 +1220,7 @@ fn collect_pool_workers(workers: &[Arc<dyn Worker>], pool: RoutingPool) -> Vec<&
 }
 
 /// Update `(epd_full_ready, epd_text_only_ready)` from one model's worker pool
-/// under `placement`.
+/// under `ctx`.
 ///
 /// A model waiting solely on tokenizer autoload already has a compatible
 /// worker pipeline; only models with an encode worker count toward full EPD
@@ -1151,7 +1228,7 @@ fn collect_pool_workers(workers: &[Arc<dyn Worker>], pool: RoutingPool) -> Vec<&
 fn accumulate_epd_model_readiness(
     sglang_epd: bool,
     workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
+    ctx: EpdPolicyContext<'_>,
     entry_ready_for_workers: Option<bool>,
     epd_full_ready: &mut bool,
     epd_text_only_ready: &mut bool,
@@ -1160,16 +1237,13 @@ fn accumulate_epd_model_readiness(
         .iter()
         .any(|worker| *worker.worker_type() == WorkerType::Encode);
     let ready_for_workers = entry_ready_for_workers
-        .unwrap_or_else(|| epd_pipeline_or_text_ready(sglang_epd, has_encode, workers, placement));
+        .unwrap_or_else(|| epd_pipeline_or_text_ready(sglang_epd, has_encode, workers, ctx));
     if ready_for_workers {
         if has_encode {
             *epd_full_ready = true;
         }
         *epd_text_only_ready = true;
-    } else if has_encode
-        && !*epd_text_only_ready
-        && epd_text_pair_ready(sglang_epd, workers, placement)
-    {
+    } else if has_encode && !*epd_text_only_ready && epd_text_pair_ready(sglang_epd, workers, ctx) {
         *epd_text_only_ready = true;
     }
 }
@@ -1277,19 +1351,43 @@ fn liveness_fallback_applies(
     pool_all_vetoed_for_liveness(&paired_prefills) || pool_all_vetoed_for_liveness(decodes)
 }
 
+/// Effective media-reference demand for unhinted EPD multimodal requests,
+/// matching `multimodal::resolve_mm_processing_for` over the full registered
+/// model pool.
+fn non_sglang_effective_media_refs(
+    mm_processing: MmProcessingMode,
+    workers: &[Arc<dyn Worker>],
+) -> bool {
+    match mm_processing {
+        MmProcessingMode::Router => false,
+        MmProcessingMode::Worker => true,
+        MmProcessingMode::Auto => {
+            let mut encoders = workers
+                .iter()
+                .filter(|worker| *worker.worker_type() == WorkerType::Encode)
+                .peekable();
+            encoders.peek().is_some()
+                && encoders.all(|worker| {
+                    encoder_takes_ref_handoff(worker.as_ref())
+                        && labels::accepts_media_refs(worker.as_ref())
+                })
+        }
+    }
+}
+
 /// Whether `workers` hold an admitted compatible pipeline (when `has_encode`)
 /// or plain-text prefill/decode pair for the configured EPD mode.
 fn epd_pipeline_or_text_ready(
     sglang_epd: bool,
     has_encode: bool,
     workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
+    ctx: EpdPolicyContext<'_>,
 ) -> bool {
     match (sglang_epd, has_encode) {
-        (true, true) => prepared_pipeline_ready_for_policy(workers, placement),
-        (true, false) => sglang_epd_text_pair_ready(workers, placement),
-        (false, true) => non_sglang_epd_pipeline_ready(workers, placement),
-        (false, false) => non_sglang_epd_text_pair_ready(workers, placement),
+        (true, true) => prepared_pipeline_ready_for_policy(workers, ctx),
+        (true, false) => sglang_epd_text_pair_ready(workers, ctx),
+        (false, true) => non_sglang_epd_pipeline_ready(workers, ctx),
+        (false, false) => non_sglang_epd_text_pair_ready(workers, ctx),
     }
 }
 
@@ -1298,12 +1396,12 @@ fn epd_pipeline_or_text_ready(
 fn epd_text_pair_ready(
     sglang_epd: bool,
     workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
+    ctx: EpdPolicyContext<'_>,
 ) -> bool {
     if sglang_epd {
-        sglang_epd_text_pair_ready(workers, placement)
+        sglang_epd_text_pair_ready(workers, ctx)
     } else {
-        non_sglang_epd_text_pair_ready(workers, placement)
+        non_sglang_epd_text_pair_ready(workers, ctx)
     }
 }
 
@@ -1323,14 +1421,15 @@ fn prepared_encoder_capable(encoder: &dyn Worker) -> bool {
 }
 
 /// Whether a non-SGLang `Encode` worker on `RoutingPool::GrpcEncode` can serve
-/// multimodal requests under `encode_handoff` without caller-only media refs.
-fn grpc_encoder_capable(encoder: &dyn Worker) -> bool {
+/// multimodal requests under `encode_handoff` and `media_refs`.
+fn grpc_encoder_capable(encoder: &dyn Worker, media_refs: bool) -> bool {
     !labels::worker_language_model_only(encoder)
+        && (!media_refs || labels::accepts_media_refs(encoder))
         && match encode::encode_handoff(encoder.metadata().spec.runtime_type) {
             Some(EncodeHandoff::Push) => {
                 encode::ec_role(&encoder.metadata().spec.labels, "ec_producer")
             }
-            Some(EncodeHandoff::Rendezvous) => true,
+            Some(EncodeHandoff::Rendezvous) => !media_refs,
             Some(EncodeHandoff::PreparedInput) | None => false,
         }
 }
@@ -1346,33 +1445,35 @@ fn grpc_pair_fits(encoder: &dyn Worker, prefill: &dyn Worker, decode: &dyn Worke
 }
 
 /// Whether a non-SGLang EPD model with registered encode workers holds an
-/// admitted E/P/D pipeline under `placement`.
+/// admitted E/P/D pipeline under `ctx`.
 ///
-/// For gRPC encoders, mirrors request placement (`encoder_capable`,
-/// `encoder_feeds`, EC contracts, overload lifting, `engine_decides`,
-/// and liveness fallback). For HTTP-only encode workers in non-gRPC setups,
-/// requires an admitted HTTP encode worker alongside an admitted HTTP P/D pair.
-fn non_sglang_epd_pipeline_ready(
-    workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
-) -> bool {
+/// Computes the effective media-reference mode over all registered model
+/// workers before applying Grand Central binding label restrictions, and
+/// mirrors request placement (`grpc_encoder_capable`, `encoder_feeds`, EC
+/// contracts, overload lifting, `engine_decides`, and liveness fallback).
+/// For HTTP-only encode workers in non-gRPC setups, requires an admitted HTTP
+/// encode worker alongside an admitted HTTP P/D pair.
+fn non_sglang_epd_pipeline_ready(workers: &[Arc<dyn Worker>], ctx: EpdPolicyContext<'_>) -> bool {
+    let media_refs = non_sglang_effective_media_refs(ctx.placement.mm_processing, workers);
     let grpc_ready = grpc_encode_pipeline_ready(
         workers,
-        placement,
-        false,
-        grpc_encoder_capable,
+        ctx,
+        media_refs,
+        |encoder| grpc_encoder_capable(encoder, media_refs),
         encoder_feeds,
         grpc_pair_fits,
     );
     if grpc_ready {
         return true;
     }
-    let http_encode_admitted = workers.iter().any(|worker| {
+    let effective_placement = ctx.effective_placement();
+    let scoped = ctx.binding_scoped_workers(workers);
+    let http_encode_admitted = scoped.iter().any(|worker| {
         *worker.worker_type() == WorkerType::Encode
             && *worker.connection_mode() == ConnectionMode::Http
-            && worker_admitted(worker.as_ref(), !placement.overload_shed)
+            && worker_admitted(worker.as_ref(), !effective_placement.overload_shed)
     });
-    http_encode_admitted && wire_text_pair_ready(workers, PdWire::Http, placement)
+    http_encode_admitted && wire_text_pair_ready(scoped.as_ref(), PdWire::Http, effective_placement)
 }
 
 /// Whether `workers` hold an admitted plain-text P/D pair on `wire` under
@@ -1386,61 +1487,87 @@ fn wire_text_pair_ready(
     let (prefill_pool, decode_pool) = wire.pools();
     let all_prefills = collect_pool_workers(workers, prefill_pool);
     let all_decodes = collect_pool_workers(workers, decode_pool);
+    let wire_matches = |p: &dyn Worker, d: &dyn Worker| {
+        wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+            .is_none()
+    };
     any_admitted_pd_pair(
         &all_prefills,
         &all_decodes,
         placement,
+        matches!(wire, PdWire::Grpc),
         |p| has_wire_partner(p, &all_decodes, wire, placement.pairing),
-        |p, d| {
-            wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
-                .is_none()
-        },
+        wire_matches,
+        wire_matches,
     )
 }
 
-/// Whether `prefills` and `decodes` hold an admitted pair under `can_pair`,
-/// computing pool-level overload lifting (`pd_overload_lifts`) and
-/// `placement::relaxed_pair`'s all-vetoed liveness fallback against
-/// `is_paired_prefill` (matching placement's `PdPairIndex::prefill`).
+/// Whether `prefills` and `decodes` hold an admitted pair under `can_pair`.
+///
+/// Determines the winning placement tier across runtimes (`tier_can_pair`,
+/// honoring `runtime_specific` preference for `Specified` runtimes) before
+/// checking `can_pair`: if any `(prefill, decode)` pair satisfies
+/// `tier_can_pair` in the non-liveness tier (`open` / `LiftedVeto::Overload`),
+/// placement never enters `relaxed_pair`'s liveness fallback (`tier_can_pair`
+/// matches in Tier 1 without `can_pair` returning `false`).
 fn any_admitted_pd_pair(
     prefills: &[&dyn Worker],
     decodes: &[&dyn Worker],
     placement: EpdPlacementPolicy,
+    runtime_specific: bool,
     is_paired_prefill: impl Fn(&dyn Worker) -> bool,
+    tier_can_pair: impl Fn(&dyn Worker, &dyn Worker) -> bool,
     can_pair: impl Fn(&dyn Worker, &dyn Worker) -> bool,
 ) -> bool {
-    let has_pair = |p_ok: &dyn Fn(&dyn Worker) -> bool, d_ok: &dyn Fn(&dyn Worker) -> bool| {
+    let has_pair = |p_ok: &dyn Fn(&dyn Worker) -> bool,
+                    d_ok: &dyn Fn(&dyn Worker) -> bool,
+                    pair_ok: &dyn Fn(&dyn Worker, &dyn Worker) -> bool| {
         prefills.iter().copied().filter(|p| p_ok(*p)).any(|p| {
             decodes
                 .iter()
                 .copied()
                 .filter(|d| d_ok(*d))
-                .any(|d| can_pair(p, d))
+                .any(|d| pair_ok(p, d))
         })
     };
     let (lift_prefill, lift_decode) =
         pd_overload_lifts(prefills, decodes, placement, &is_paired_prefill);
-    if has_pair(&|p| worker_admitted(p, lift_prefill), &|d| {
-        worker_admitted(d, lift_decode)
-    }) {
+    let tier1_p = |p: &dyn Worker| worker_admitted(p, lift_prefill);
+    let tier1_d = |d: &dyn Worker| worker_admitted(d, lift_decode);
+    let only_specified = runtime_specific
+        && has_pair(
+            &|p| tier1_p(p) && p.metadata().spec.runtime_type.is_specified(),
+            &|d| tier1_d(d) && d.metadata().spec.runtime_type.is_specified(),
+            &tier_can_pair,
+        );
+    let t1_p = |p: &dyn Worker| {
+        tier1_p(p) && (!only_specified || p.metadata().spec.runtime_type.is_specified())
+    };
+    let t1_d = |d: &dyn Worker| {
+        tier1_d(d) && (!only_specified || d.metadata().spec.runtime_type.is_specified())
+    };
+    if has_pair(&t1_p, &t1_d, &can_pair) {
         return true;
+    }
+    if has_pair(&t1_p, &t1_d, &tier_can_pair) {
+        return false;
     }
     liveness_fallback_applies(prefills, decodes, placement, &is_paired_prefill)
         && has_pair(
             &|p| worker_routable_for_liveness_fallback(p, placement.overload_shed),
             &|d| worker_routable_for_liveness_fallback(d, placement.overload_shed),
+            &can_pair,
         )
 }
 
 /// Whether `workers` hold an admitted, wire-compatible plain-text P/D pair for
-/// a non-SGLang EPD model under `placement` (checking both gRPC and HTTP wires).
-fn non_sglang_epd_text_pair_ready(
-    workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
-) -> bool {
+/// a non-SGLang EPD model under `ctx` (checking both gRPC and HTTP wires).
+fn non_sglang_epd_text_pair_ready(workers: &[Arc<dyn Worker>], ctx: EpdPolicyContext<'_>) -> bool {
+    let placement = ctx.effective_placement();
+    let scoped = ctx.binding_scoped_workers(workers);
     [PdWire::Grpc, PdWire::Http]
         .into_iter()
-        .any(|wire| wire_text_pair_ready(workers, wire, placement))
+        .any(|wire| wire_text_pair_ready(scoped.as_ref(), wire, placement))
 }
 
 /// Whether `prefill` and `decode` are statically compatible for plain-text
@@ -1490,28 +1617,33 @@ pub(crate) fn prepared_pipeline_ready(
 ) -> bool {
     prepared_pipeline_ready_for_policy(
         workers,
-        EpdPlacementPolicy {
-            pairing: mode,
-            overload_shed,
-            prefill_weighs_load: false,
-            engine_decides: false,
+        EpdPolicyContext {
+            model: "",
+            placement: EpdPlacementPolicy {
+                pairing: mode,
+                overload_shed,
+                prefill_weighs_load: false,
+                engine_decides: false,
+                mm_processing: MmProcessingMode::Auto,
+            },
+            engine: None,
         },
     )
 }
 
-/// Whether the admitted workers hold one prepared-input pipeline under the
-/// active [`EpdPlacementPolicy`].
+/// Whether the admitted workers hold one prepared-input pipeline under `ctx`.
 ///
 /// Mirrors multimodal EPD placement (`worker_selection.rs` and `grand_central`),
-/// evaluating P/D overload and liveness fallbacks over the encoder-compatible
-/// subsets with `prepared_input::pipeline_fits`.
+/// applying Grand Central binding label restrictions and evaluating P/D
+/// overload and liveness fallbacks over the encoder-compatible subsets with
+/// `prepared_input::pipeline_fits`.
 fn prepared_pipeline_ready_for_policy(
     workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
+    ctx: EpdPolicyContext<'_>,
 ) -> bool {
     grpc_encode_pipeline_ready(
         workers,
-        placement,
+        ctx,
         true,
         prepared_encoder_capable,
         prepared_input::compatible,
@@ -1615,42 +1747,50 @@ fn has_non_liveness_pd_pair(
 
 /// Decode candidates retained by Grand Central's first attempt (`encode_by_engine`
 /// with `ruled`: runtime-specified, `PreparedInput` served by some registered
-/// encoder, and `gc_stated_vision` when `media_refs` carries vision pairs under
+/// encoder in the unscoped pool `unscoped_grpc_encoders`, and `gc_stated_vision`
+/// when `media_refs` carries vision pairs among served decodes under
 /// `encoders.serves`).
 fn grand_central_attempt1_decodes<'a>(
     all_prefills: &[&dyn Worker],
     all_decodes: &[&'a dyn Worker],
-    all_grpc_encoders: &[&dyn Worker],
+    scoped_grpc_encoders: &[&dyn Worker],
+    unscoped_grpc_encoders: &[&dyn Worker],
     placement: EpdPlacementPolicy,
     media_refs: bool,
 ) -> Vec<&'a dyn Worker> {
-    let member_encoders: Vec<&dyn Worker> = all_grpc_encoders
+    let member_encoders: Vec<&dyn Worker> = scoped_grpc_encoders
         .iter()
         .copied()
         .filter(|e| grpc_encode_candidate_matches(*e, media_refs, true))
         .collect();
+    let served_decodes: Vec<&'a dyn Worker> = all_decodes
+        .iter()
+        .copied()
+        .filter(|d| {
+            let spec = &d.metadata().spec;
+            spec.runtime_type.is_specified()
+                && (encode::encode_handoff(spec.runtime_type) != Some(EncodeHandoff::PreparedInput)
+                    || unscoped_grpc_encoders
+                        .iter()
+                        .any(|e| prepared_input::compatible(*e, *d)))
+        })
+        .collect();
     let any_vision_pair = media_refs
         && all_prefills.iter().copied().any(|p| {
             member_encoders.iter().any(|e| gc_encode_hands_to(*e, p))
-                && all_decodes.iter().copied().any(|d| {
+                && served_decodes.iter().copied().any(|d| {
                     gc_stated_vision(d)
                         && PdWire::Grpc
                             .mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
                             .is_none()
                 })
         });
-    all_decodes
-        .iter()
-        .copied()
-        .filter(|d| {
-            let spec = &d.metadata().spec;
-            spec.runtime_type.is_specified()
-                && (!any_vision_pair || gc_stated_vision(*d))
-                && (encode::encode_handoff(spec.runtime_type) != Some(EncodeHandoff::PreparedInput)
-                    || all_grpc_encoders
-                        .iter()
-                        .any(|e| prepared_input::compatible(*e, *d)))
-        })
+    if !any_vision_pair {
+        return served_decodes;
+    }
+    served_decodes
+        .into_iter()
+        .filter(|d| gc_stated_vision(*d))
         .collect()
 }
 
@@ -1661,43 +1801,55 @@ fn grand_central_attempt1_decodes<'a>(
 /// fallback semantics).
 fn grpc_encode_pipeline_ready(
     workers: &[Arc<dyn Worker>],
-    placement: EpdPlacementPolicy,
+    ctx: EpdPolicyContext<'_>,
     media_refs: bool,
     encoder_capable: impl Fn(&dyn Worker) -> bool,
     worker_compatible: impl Fn(&dyn Worker, &dyn Worker) -> bool,
     pair_fits: impl Fn(&dyn Worker, &dyn Worker, &dyn Worker) -> bool,
 ) -> bool {
-    let all_grpc_encoders = collect_pool_workers(workers, RoutingPool::GrpcEncode);
+    let classic_placement = ctx.placement;
+    let engine_placement = ctx.effective_placement();
+    let scoped = ctx.binding_scoped_workers(workers);
+    let unscoped_grpc_encoders = collect_pool_workers(workers, RoutingPool::GrpcEncode);
+    let unscoped_prefills = collect_pool_workers(workers, RoutingPool::GrpcPrefill);
+    let unscoped_decodes = collect_pool_workers(workers, RoutingPool::GrpcDecode);
+    let all_grpc_encoders = collect_pool_workers(scoped.as_ref(), RoutingPool::GrpcEncode);
     let all_encoders: Vec<&dyn Worker> = all_grpc_encoders
         .iter()
         .copied()
         .filter(|w| encoder_capable(*w))
         .collect();
-    let all_prefills = collect_pool_workers(workers, RoutingPool::GrpcPrefill);
-    let all_decodes = collect_pool_workers(workers, RoutingPool::GrpcDecode);
+    let all_prefills = collect_pool_workers(scoped.as_ref(), RoutingPool::GrpcPrefill);
+    let all_decodes = collect_pool_workers(scoped.as_ref(), RoutingPool::GrpcDecode);
 
-    let pipeline_with = |prefill_encoders: &[&dyn Worker],
+    let pipeline_with = |placement: EpdPlacementPolicy,
+                         prefill_encoders: &[&dyn Worker],
                          prefills: &[&dyn Worker],
                          decodes: &[&dyn Worker]|
      -> bool {
         if prefill_encoders.is_empty() {
             return false;
         }
+        let wire_can_pair = |p: &dyn Worker, d: &dyn Worker| {
+            PdWire::Grpc
+                .mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                .is_none()
+        };
         let can_pair = |p: &dyn Worker, d: &dyn Worker| {
             prefill_encoders
                 .iter()
                 .any(|e| worker_compatible(*e, p) && pair_fits(*e, p, d))
-                && PdWire::Grpc
-                    .mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
-                    .is_none()
+                && wire_can_pair(p, d)
         };
-        // Mirror `placement`'s overload lifting and `relaxed_pair`'s liveness
-        // tier over the active prefill and decode candidate pools.
+        // Mirror `placement`'s tier precedence (`overload` vs `relaxed_pair`'s
+        // liveness fallback) across runtimes before checking `can_pair`.
         any_admitted_pd_pair(
             prefills,
             decodes,
             placement,
+            true,
             |p| has_wire_partner(p, &all_decodes, PdWire::Grpc, placement.pairing),
+            wire_can_pair,
             can_pair,
         )
     };
@@ -1714,7 +1866,7 @@ fn grpc_encode_pipeline_ready(
             .filter(|w| worker_admitted(*w, true))
             .collect()
     };
-    let selection_registered: Vec<&dyn Worker> = all_grpc_encoders
+    let selection_registered: Vec<&dyn Worker> = unscoped_grpc_encoders
         .iter()
         .copied()
         .filter(|w| grpc_encode_candidate_matches(*w, media_refs, false))
@@ -1734,14 +1886,14 @@ fn grpc_encode_pipeline_ready(
     };
     let prefer_vision = media_refs && {
         let fed = |w: &dyn Worker| selection_registered.iter().any(|e| encoder_feeds(*e, w));
-        all_prefills.iter().copied().any(|p| {
+        unscoped_prefills.iter().copied().any(|p| {
             fed(p)
-                && all_decodes.iter().copied().any(|d| {
+                && unscoped_decodes.iter().copied().any(|d| {
                     fed(d)
                         && selection_decode_vision(d)
                         && p.metadata().spec.runtime_type == d.metadata().spec.runtime_type
                         && PdWire::Grpc
-                            .mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                            .mismatch(p.pd_pairing(), d.pd_pairing(), classic_placement.pairing)
                             .is_none()
                 })
         })
@@ -1768,27 +1920,41 @@ fn grpc_encode_pipeline_ready(
     // Shared `encode_selection_over` fallback decision (used by Classic and by
     // Grand Central attempt 2): lift/merge overloaded capable encoders when
     // shedding is off and `available_encode` is empty or holds no non-liveness pair.
-    let merge_fallback = !placement.overload_shed
+    let merge_fallback = !classic_placement.overload_shed
         && (selection_available.is_empty()
             || !has_non_liveness_pd_pair(
-                &all_prefills,
-                &all_decodes,
+                &unscoped_prefills,
+                &unscoped_decodes,
                 &selection_available,
                 prefer_vision,
-                placement.pairing,
+                classic_placement.pairing,
             ));
 
-    if placement.engine_decides {
-        // Grand Central (`Engine::encode_pair`) lifts overload on encoders only
-        // when no encode class opens at all (`!side.encoders.any_open()`),
-        // across all registered encoders regardless of prefill membership.
-        let any_open_gc_encoder = all_grpc_encoders
+    if engine_placement.engine_decides {
+        // Grand Central (`Engine::encode_pair`) evaluates encoder openness
+        // against the active encode profile's hard filters and lifts overload
+        // only when no encode class opens at all (`!side.encoders.any_open()`),
+        // across registered encoders bound to the model's labels.
+        let any_open_gc_encoder = all_grpc_encoders.iter().any(|w| {
+            ctx.encode_worker_open(*w, false) && grpc_encode_candidate_matches(*w, media_refs, true)
+        });
+        let gc_open_encoders: Vec<&dyn Worker> = all_encoders
             .iter()
-            .any(|w| w.is_available() && grpc_encode_candidate_matches(*w, media_refs, true));
-        let open_encoders = if !available_encoders.is_empty() {
-            available_encoders
-        } else if !placement.overload_shed && !any_open_gc_encoder {
-            fallback_encoders()
+            .copied()
+            .filter(|w| ctx.encode_worker_open(*w, false))
+            .collect();
+        let open_encoders = if !gc_open_encoders.is_empty() {
+            gc_open_encoders
+        } else if !engine_placement.overload_shed && !any_open_gc_encoder {
+            let lifted: Vec<&dyn Worker> = all_encoders
+                .iter()
+                .copied()
+                .filter(|w| ctx.encode_worker_open(*w, true))
+                .collect();
+            if lifted.is_empty() {
+                return false;
+            }
+            lifted
         } else {
             return false;
         };
@@ -1797,11 +1963,7 @@ fn grpc_encode_pipeline_ready(
             .copied()
             .filter(|w| {
                 grpc_encode_candidate_matches(*w, media_refs, true)
-                    && if any_open_gc_encoder {
-                        w.is_available()
-                    } else {
-                        worker_admitted(*w, true)
-                    }
+                    && ctx.encode_worker_open(*w, !any_open_gc_encoder)
             })
             .collect();
         let attempt1_prefills: Vec<&dyn Worker> = all_prefills
@@ -1813,10 +1975,16 @@ fn grpc_encode_pipeline_ready(
             &all_prefills,
             &all_decodes,
             &all_grpc_encoders,
-            placement,
+            &unscoped_grpc_encoders,
+            engine_placement,
             media_refs,
         );
-        if pipeline_with(&open_encoders, &attempt1_prefills, &attempt1_decodes) {
+        if pipeline_with(
+            engine_placement,
+            &open_encoders,
+            &attempt1_prefills,
+            &attempt1_decodes,
+        ) {
             return true;
         }
         let attempt2_encoders = if merge_fallback {
@@ -1830,6 +1998,7 @@ fn grpc_encode_pipeline_ready(
             .filter(|p| attempt2_encoders.iter().any(|e| encoder_feeds(*e, *p)))
             .collect();
         return pipeline_with(
+            engine_placement,
             &open_encoders,
             &attempt2_prefills,
             &selection_decodes(&attempt2_encoders),
@@ -1847,20 +2016,30 @@ fn grpc_encode_pipeline_ready(
         selection_available
     };
     pipeline_with(
+        classic_placement,
         &prefill_encoders,
         &selection_prefills(&eligible_encoders),
         &selection_decodes(&eligible_encoders),
     )
 }
 
-fn sglang_epd_text_pair_ready(workers: &[Arc<dyn Worker>], placement: EpdPlacementPolicy) -> bool {
-    let all_prefills = collect_pool_workers(workers, RoutingPool::GrpcPrefill);
-    let all_decodes = collect_pool_workers(workers, RoutingPool::GrpcDecode);
+fn sglang_epd_text_pair_ready(workers: &[Arc<dyn Worker>], ctx: EpdPolicyContext<'_>) -> bool {
+    let placement = ctx.effective_placement();
+    let scoped = ctx.binding_scoped_workers(workers);
+    let all_prefills = collect_pool_workers(scoped.as_ref(), RoutingPool::GrpcPrefill);
+    let all_decodes = collect_pool_workers(scoped.as_ref(), RoutingPool::GrpcDecode);
+    let wire_matches = |p: &dyn Worker, d: &dyn Worker| {
+        PdWire::Grpc
+            .mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+            .is_none()
+    };
     any_admitted_pd_pair(
         &all_prefills,
         &all_decodes,
         placement,
+        true,
         |p| has_wire_partner(p, &all_decodes, PdWire::Grpc, placement.pairing),
+        wire_matches,
         |p, d| sglang_epd_text_pair_compatible(p, d, placement.pairing),
     )
 }

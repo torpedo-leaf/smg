@@ -2,6 +2,8 @@
 //! ([`ViewLists`]), and what one worker's registration reads as under
 //! them ([`ViewListPositions`]).
 
+#[cfg(feature = "in-process")]
+use std::collections::HashMap;
 use std::{cmp::Ordering, collections::BTreeMap};
 
 use rustc_hash::FxHashMap;
@@ -175,5 +177,22 @@ impl ViewLists {
             break;
         }
         bits
+    }
+
+    /// Whether `labels` satisfies every selector whose bit is set in `mask`.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn carries_mask(&self, mask: u64, labels: &HashMap<String, String>) -> bool {
+        self.labels
+            .iter()
+            .filter(|selector| (mask >> selector.bit) & 1 != 0)
+            .all(|selector| {
+                labels.get(&*selector.key).is_some_and(|held| {
+                    selector
+                        .value
+                        .as_deref()
+                        .is_none_or(|want| want == held.as_str())
+                })
+            })
     }
 }
